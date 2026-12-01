@@ -6,6 +6,8 @@
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
+#include "hw/core/qdev-properties.h"
+#include "monitor/qdev.h"
 #include "system/block-backend.h"
 #include "hw/block/flash.h"
 #include "hw/char/clarion_scif.h"
@@ -32,6 +34,8 @@
 #include "hw/timer/tmu012.h"
 #include "hw/sd/renesas_sdhi.h"
 #include "hw/sd/sd.h"
+#include "hw/usb/hcd-ohci.h"
+#include "hw/usb/usb.h"
 #include "hw/core/irq.h"
 #include "target/sh4/cpu-qom.h"
 #include "target/sh4/cpu.h"
@@ -91,6 +95,7 @@
  */
 #define QY7_HSCIF_BASE 0xffe48000
 #define QY7_USBPHY_BASE 0xffe70800
+#define QY7_OHCI_BASE 0xffe70400
 #define QY7_INT2_BASE 0xff804000
 #define QY7_DU_BASE 0xfff80000
 #define QY7_2DG_BASE 0xffe80000
@@ -113,6 +118,8 @@ typedef struct QY7MachineState {
     bool paired_card;
     bool micom_on;
     bool bcm_on;
+    bool tcu_on;
+    char *tcu_netdev;
     bool micom_generic_reply;
     uint8_t micom_generic_reply_subcode;
     bool micom_audio_off;
@@ -166,6 +173,11 @@ static void qy7_gps_position_update(QY7MachineState *s)
         clarion_qy7_gps_set_motion(s->gps, s->gps_speed_kmh, s->gps_course);
     }
 }
+
+static bool qy7_get_tcu(Object *obj, Error **errp);
+static void qy7_set_tcu(Object *obj, bool value, Error **errp);
+static char *qy7_tcu_netdev_get(Object *obj, Error **errp);
+static void qy7_tcu_netdev_set(Object *obj, const char *value, Error **errp);
 
 static void qy7_uart_tx(void *opaque, uint8_t byte)
 {
@@ -238,6 +250,8 @@ static void qy7_machine_instance_init(Object *obj)
     s->paired_card = true;
     s->micom_on = true;
     s->bcm_on = true;
+    s->tcu_on = true;
+    s->tcu_netdev = g_strdup("");
     s->micom_generic_reply = false;
     s->micom_generic_reply_subcode = 0;
     s->micom_audio_off = true;
@@ -251,6 +265,13 @@ static void qy7_machine_instance_init(Object *obj)
     s->mcan_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy7_mcan_key_timer, s);
     object_property_add_uint8_ptr(obj, "micom-generic-reply-subcode",
         &s->micom_generic_reply_subcode, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_bool(obj, "tcu", qy7_get_tcu, qy7_set_tcu);
+    object_property_set_description(obj, "tcu",
+        "Attach the QY7 USB modem (default on)");
+    object_property_add_str(obj, "tcu-netdev", qy7_tcu_netdev_get,
+                            qy7_tcu_netdev_set);
+    object_property_set_description(obj, "tcu-netdev",
+        "Network backend for the built-in TCU modem (default: none)");
     /*
      * DU dot clock. 33333333 Hz is an assumed reference clock, not a
      * measured board value. Zero disables frame ticks.
@@ -296,6 +317,31 @@ static void qy7_machine_instance_init(Object *obj)
 static bool qy7_get_paired_card(Object *obj, Error **errp)
 {
     return ((QY7MachineState *)obj)->paired_card;
+}
+
+static char *qy7_tcu_netdev_get(Object *obj, Error **errp)
+{
+    (void)errp;
+    return g_strdup(((QY7MachineState *)obj)->tcu_netdev);
+}
+
+static void qy7_tcu_netdev_set(Object *obj, const char *value, Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+
+    (void)errp;
+    g_free(s->tcu_netdev);
+    s->tcu_netdev = g_strdup(value);
+}
+
+static bool qy7_get_tcu(Object *obj, Error **errp)
+{
+    return ((QY7MachineState *)obj)->tcu_on;
+}
+
+static void qy7_set_tcu(Object *obj, bool value, Error **errp)
+{
+    ((QY7MachineState *)obj)->tcu_on = value;
 }
 
 static void qy7_set_paired_card(Object *obj, bool value, Error **errp)
@@ -889,6 +935,7 @@ static void qy7_init(MachineState *machine)
     ClarionScif *scif1;
     ClarionScif *scif3;
     ClarionScif *scif7;
+    ClarionScif *hscif;
     QY7DispSink *disp_sink;
     DeviceState *du;
     DeviceState *g2d;
@@ -1116,9 +1163,45 @@ static void qy7_init(MachineState *machine)
         scif7->ublox_tx = clarion_qy7_gps_rx_byte;
         clarion_qy7_gps_set_sink(qmachine->gps, qy7_gps_sink, scif7);
     }
-    /* HSCIF: the same polling routine, SCFSR at VA 0x00e40010 (area 7). */
-    qy7_scif_with_alias(sysmem, QY7_HSCIF_BASE, "qy7.hscif", 8, NULL);
+    /*
+     * HSCIF Index 8 receives through HPB-DMAC channel 20. The guest programs
+     * DSAR with SCFRDR (0xFFE48014); its completion IRQ is the HPB channel
+     * interrupt, so the HSCIF itself has no RX IRQ input.
+     */
+    hscif = qy7_scif_with_alias(sysmem, QY7_HSCIF_BASE, "qy7.hscif", 8, NULL);
+    hscif->dmac = dmac;
+    hscif->dma_feed = clarion_hpbdma_feed;
+    hscif->dma_eod = clarion_hpbdma_eod;
     clarion_usbphy_init(sysmem, QY7_USBPHY_BASE, 2, "qy7.usbphy");
+    {
+        DeviceState *ohci = qdev_new(TYPE_SYSBUS_OHCI);
+        MemoryRegion *alias = g_new0(MemoryRegion, 1);
+
+        qdev_set_id(ohci, g_strdup("qy7-ohci"), &error_fatal);
+        qdev_prop_set_uint32(ohci, "num-ports", 2);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(ohci), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ohci), 0, QY7_OHCI_BASE, 2);
+        sysbus_connect_irq(SYS_BUS_DEVICE(ohci), 0,
+                           clarion_qy7_int2_ohci_irq(int2));
+        memory_region_init_alias(alias, NULL, "qy7.ohci-a7",
+                                 sysbus_mmio_get_region(
+                                     SYS_BUS_DEVICE(ohci), 0),
+                                 0, 0x100);
+        memory_region_add_subregion(sysmem, A7ADDR(QY7_OHCI_BASE), alias);
+        if (qmachine->tcu_on) {
+            DeviceState *tcu = qdev_new("usb-cdc-acm");
+
+            qdev_set_id(tcu, g_strdup("qy7-tcu"), &error_fatal);
+            qdev_prop_set_bit(tcu, "fomab", true);
+            if (qmachine->tcu_netdev && qmachine->tcu_netdev[0]) {
+                object_property_set_str(OBJECT(tcu), "netdev",
+                                        qmachine->tcu_netdev, &error_fatal);
+            }
+            usb_realize_and_unref(USB_DEVICE(tcu),
+                                  &SYSBUS_OHCI(ohci)->ohci.bus,
+                                  &error_fatal);
+        }
+    }
 
     create_unimplemented_device("qy7.dbsc", 0xfe800000, 0x10000);
     create_unimplemented_device("qy7.lbsc", 0xff800200, 0x200);

@@ -61,9 +61,10 @@
 #define INT2_RCAN_INDEX (INT2_UART_INDEX + 1)
 #define INT2_SCIF_CHANNELS 6
 #define INT2_SCIF_INDEX (INT2_RCAN_INDEX + 1)
+#define INT2_USB_INDEX (INT2_SCIF_INDEX + INT2_SCIF_CHANNELS)
 #define INT2_SOURCE_COUNT (INT2_TMU_CHANNELS + INT2_HPB_CHANNELS + \
                            INT2_DISPLAY_SOURCES + INT2_SDHI_SOURCES + \
-                           2 + INT2_SCIF_CHANNELS + 1)
+                           2 + INT2_SCIF_CHANNELS + 2)
 #define INT2_EXTIRQ_INDEX (INT2_SOURCE_COUNT - 1)
 #define INT2_BIT22_INDEX INT2_SOURCE_COUNT
 #define INT2_TOTAL_SOURCE_COUNT (INT2_SOURCE_COUNT + 1)
@@ -110,6 +111,8 @@ struct ClarionQy7Int2 {
     bool uart_pending;
     qemu_irq rcan_irq;
     bool rcan_pending;
+    qemu_irq ohci_irq;
+    bool ohci_pending;
     qemu_irq extirq;
     bool extirq_pending;
     bool bit22_pending;
@@ -198,6 +201,14 @@ static void int2_update(ClarionQy7Int2 *s)
                               !(s->mask & BIT(INT2_SCIF_GROUP_BIT));
             pending += source->pending;
         }
+    }
+    {
+        struct intc_source *source = &s->src[INT2_USB_INDEX];
+
+        source->vect = 0x580;
+        source->priority = INT2_QY7_PRIORITY;
+        source->pending = s->ohci_pending && !(s->mask & BIT(8));
+        pending += source->pending;
     }
     {
         struct intc_source *source = &s->src[INT2_EXTIRQ_INDEX];
@@ -311,6 +322,18 @@ static void int2_rcan_set(void *opaque, int n, int level)
     int2_update(s);
 }
 
+static void int2_ohci_set(void *opaque, int n, int level)
+{
+    ClarionQy7Int2 *s = opaque;
+
+    (void)n;
+    if (s->ohci_pending == !!level) {
+        return;
+    }
+    s->ohci_pending = !!level;
+    int2_update(s);
+}
+
 static void int2_extirq_set(void *opaque, int n, int level)
 {
     ClarionQy7Int2 *s = opaque;
@@ -358,6 +381,8 @@ static uint64_t int2_reg_read(ClarionQy7Int2 *s, hwaddr addr)
                (s->sdhi_pending ? BIT(29) : 0) |
                (s->uart_pending ? BIT(INT2_UART_GROUP_BIT) : 0) |
                (s->rcan_pending ? BIT(INT2_RCAN_GROUP_BIT) : 0);
+    case 0x58:
+        return s->ohci_pending ? BIT(0) : 0;
     case INT2_MASK_SET:
         return s->mask;
     default:
@@ -434,6 +459,7 @@ static void int2_reset(void *opaque)
     s->sdhi_pending = 0;
     s->uart_pending = false;
     s->rcan_pending = false;
+    s->ohci_pending = false;
     s->extirq_pending = false;
     s->scif_pending = 0;
     memset(s->unk, 0, sizeof(s->unk));
@@ -485,6 +511,7 @@ ClarionQy7Int2 *clarion_qy7_int2_init(MemoryRegion *sysmem, hwaddr base,
     }
     s->uart_irq = qemu_allocate_irq(int2_uart_set, s, 0);
     s->rcan_irq = qemu_allocate_irq(int2_rcan_set, s, 0);
+    s->ohci_irq = qemu_allocate_irq(int2_ohci_set, s, 0);
     s->extirq = qemu_allocate_irq(int2_extirq_set, s, 0);
     s->bit22_irq = qemu_allocate_irq(int2_bit22_set, s, 0);
     memory_region_init_io(&s->iomem, NULL, &int2_ops, s, "qy7.int2",
@@ -542,6 +569,11 @@ qemu_irq clarion_qy7_int2_uart_irq(ClarionQy7Int2 *s)
 qemu_irq clarion_qy7_int2_rcan_irq(ClarionQy7Int2 *s)
 {
     return s->rcan_irq;
+}
+
+qemu_irq clarion_qy7_int2_ohci_irq(ClarionQy7Int2 *s)
+{
+    return s->ohci_irq;
 }
 
 qemu_irq clarion_qy7_int2_extirq(ClarionQy7Int2 *s)

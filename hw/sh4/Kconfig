@@ -30,6 +30,7 @@ config CLARION_QY7
     select CLARION_DU
     select CLARION_2DG
     select CLARION_USBPHY
+    select USB_OHCI_SYSBUS
     select PFLASH_CFI02
     select CLARION_SCIF
     select CLARION_QY7_UART

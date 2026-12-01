@@ -662,6 +662,14 @@ bool clarion_hpbdma_feed(DeviceState *dev, hwaddr periph_addr, uint8_t val)
         hwaddr mod = hpb_module_addr(s, ch);
         bool matched;
 
+        if (s->qy7_mode && ch == 20 && periph_addr == 0xffe48014) {
+            matched = mod != HPB_NO_MODULE ? mod == periph_addr
+                                           : c->dsasr == periph_addr;
+            trace_clarion_hpbdma_qy7_hscif_rx(
+                ch, false, val, c->dsasr, c->dcr, c->tcr[c->plane],
+                c->dtcsr, matched);
+        }
+
         if (!c->active || !c->left || !(c->dcr & DCR_SMDL)) {
             if (s->qy7_mode && ch == 7 &&
                 periph_addr == 0xffe47014) {
@@ -723,12 +731,19 @@ void clarion_hpbdma_eod(DeviceState *dev, hwaddr periph_addr)
     for (ch = 0; ch < CLARION_HPBDMA_NUM_CHAN; ch++) {
         ClarionHpbChan *c = &s->ch[ch];
         hwaddr mod = hpb_module_addr(s, ch);
+        bool matched = mod != HPB_NO_MODULE ? mod == periph_addr
+                                            : c->dsasr == periph_addr;
+
+        if (s->qy7_mode && ch == 20 && periph_addr == 0xffe48014) {
+            trace_clarion_hpbdma_qy7_hscif_rx(
+                ch, true, 0, c->dsasr, c->dcr, c->tcr[c->plane], c->dtcsr,
+                matched);
+        }
 
         if (!c->active || !(c->dcr & DCR_SMDL)) {
             continue;
         }
-        if (mod != HPB_NO_MODULE ? mod != periph_addr
-                                 : c->dsasr != periph_addr) {
+        if (!matched) {
             continue;
         }
         /* No empty set to finish; do not interrupt without data. */
