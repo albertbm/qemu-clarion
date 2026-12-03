@@ -89,6 +89,25 @@ OBJECT_DECLARE_SIMPLE_TYPE(RenesasCANState, RENESAS_CAN)
 #define CAN_CTL_SIZE    0x100
 #define CAN_TCU_AUTO_REPLY_GAP_MS 5
 
+/*
+ * ID_INFO record: command 0x233 op c (46 6c), a status byte, then the TCU ID,
+ * SIM ID and VIN fields at the offsets ComMid.exe reads.
+ *
+ * CAN.dll takes at most 36 ISO-TP bytes per message on this channel and
+ * answers a longer first frame with flow status 2. A longer record goes out
+ * in segments, told apart by the marker byte that leads each message: bits
+ * 4..6 number the record, bit 3 says another segment follows and bits 0..2
+ * count the segments from 0. The head unit acknowledges each segment with
+ * e0 <marker> and joins them before ComMid.exe sees the record.
+ */
+#define CAN_TCU_ID_LEN      20
+#define CAN_TCU_SIM_ID_LEN  20
+#define CAN_TCU_VIN_LEN     17
+#define CAN_TCU_RECORD_LEN  (3 + CAN_TCU_ID_LEN + CAN_TCU_SIM_ID_LEN + \
+                             CAN_TCU_VIN_LEN)
+#define CAN_TCU_SEGMENT_LEN 36      /* marker byte and 35 record bytes */
+#define CAN_TCU_MARKER_MORE 0x08
+
 #define CAN_CTLR        0x840   /* Control Register, 16 bits              */
 #define CAN_STR         0x842   /* Status Register, 16 bits, read-only    */
 
@@ -211,6 +230,17 @@ struct RenesasCANState {
     uint8_t tcu_version_marker;
     uint8_t tcu_id_marker;
     bool tcu_id_info_pending;
+    char *tcu_id;
+    char *tcu_sim_id;
+    char *tcu_vin;
+    uint8_t tcu_id_record[CAN_TCU_RECORD_LEN];
+    uint8_t tcu_id_record_len;
+    uint8_t tcu_id_record_sent;
+    uint8_t tcu_id_segment[CAN_TCU_SEGMENT_LEN];
+    uint8_t tcu_id_segment_len;
+    uint8_t tcu_id_segment_marker;
+    uint8_t tcu_id_info_offset;
+    uint8_t tcu_id_info_sequence;
 };
 
 static void can_log(RenesasCANState *s, const char *fmt, ...)
@@ -832,6 +862,66 @@ static uint8_t can_tcu_stmin_ms(uint8_t stmin)
     return 0;
 }
 
+static void can_tcu_id_record_build(RenesasCANState *s)
+{
+    uint8_t *field = s->tcu_id_record + 3;
+    size_t len;
+
+    memset(s->tcu_id_record, 0, sizeof(s->tcu_id_record));
+    s->tcu_id_record[0] = 0x46;
+    s->tcu_id_record[1] = 0x6c;
+    s->tcu_id_record_sent = 0;
+    /* one segment unless a value reaches past its 35 record bytes */
+    s->tcu_id_record_len = CAN_TCU_SEGMENT_LEN - 1;
+    if (!s->tcu_id && !s->tcu_sim_id && !s->tcu_vin) {
+        memset(field, 'A', CAN_TCU_SEGMENT_LEN - 1 - 3);
+        return;
+    }
+    if (s->tcu_id) {
+        /* The HU skips leading NULs here, so the ID sits at the field end. */
+        len = strlen(s->tcu_id);
+        memcpy(field + CAN_TCU_ID_LEN - len, s->tcu_id, len);
+    }
+    field += CAN_TCU_ID_LEN;
+    if (s->tcu_sim_id) {
+        len = strlen(s->tcu_sim_id);
+        memcpy(field, s->tcu_sim_id, len);
+        if (field + len > s->tcu_id_record + s->tcu_id_record_len) {
+            s->tcu_id_record_len = CAN_TCU_RECORD_LEN;
+        }
+    }
+    field += CAN_TCU_SIM_ID_LEN;
+    if (s->tcu_vin) {
+        memcpy(field, s->tcu_vin, strlen(s->tcu_vin));
+        s->tcu_id_record_len = CAN_TCU_RECORD_LEN;
+    }
+}
+
+/* Start the next segment of the ID_INFO record as an ISO-TP first frame. */
+static void can_tcu_id_segment_start(RenesasCANState *s, const char *trigger)
+{
+    unsigned index = s->tcu_id_record_sent / (CAN_TCU_SEGMENT_LEN - 1);
+    unsigned n = MIN(CAN_TCU_SEGMENT_LEN - 1,
+                     s->tcu_id_record_len - s->tcu_id_record_sent);
+    uint8_t first[8] = { 0x10 };
+
+    s->tcu_id_segment_marker = (s->tcu_id_segment_marker & 0x70) | index;
+    if (s->tcu_id_record_sent + n < s->tcu_id_record_len) {
+        s->tcu_id_segment_marker |= CAN_TCU_MARKER_MORE;
+    }
+    s->tcu_id_segment[0] = s->tcu_id_segment_marker;
+    memcpy(s->tcu_id_segment + 1, s->tcu_id_record + s->tcu_id_record_sent,
+           n);
+    s->tcu_id_segment_len = n + 1;
+    s->tcu_id_record_sent += n;
+    first[1] = s->tcu_id_segment_len;
+    memcpy(first + 2, s->tcu_id_segment, 6);
+    s->tcu_id_info_offset = 6;
+    s->tcu_id_info_sequence = 1;
+    can_tcu_auto_reply_queue_delay(s, trigger, sizeof(first), first, 8);
+    s->tcu_id_info_pending = true;
+}
+
 static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                                   uint8_t dlc, const uint8_t *data)
 {
@@ -921,48 +1011,52 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
             s->tcu_response_stage = 6;
         } else if (s->tcu_response_stage == 6 &&
                    marker == s->tcu_id_marker) {
-            uint8_t first[8] = { 0x10, 0x24,
-                                 (uint8_t)((marker + 0x10) & 0x70),
-                                 0x46, 0x6c, 0x00, 0x41, 0x41 };
-
-            can_tcu_auto_reply_queue_delay(s, "HU-ID_INFO-request",
-                                           sizeof(first), first, 8);
-            s->tcu_id_info_pending = true;
+            can_tcu_id_record_build(s);
+            s->tcu_id_segment_marker = (marker + 0x10) & 0x70;
+            can_tcu_id_segment_start(s, "HU-ID_INFO-request");
             s->tcu_response_stage = 7;
+        } else if (s->tcu_response_stage == 7 && !s->tcu_id_info_pending &&
+                   marker == s->tcu_id_segment_marker &&
+                   s->tcu_id_record_sent < s->tcu_id_record_len) {
+            can_tcu_id_segment_start(s, "HU-ID_INFO-segment-ACK");
         }
-    } else if (pci == 3 && dlc >= 3 && s->tcu_id_info_pending) {
-        uint8_t stmin_ms = can_tcu_stmin_ms(data[2]);
-        uint8_t cf1[8] = { 0x21, 0x41, 0x41, 0x41,
-                           0x41, 0x41, 0x41, 0x41 };
-        uint8_t cf2[8] = { 0x22, 0x41, 0x41, 0x41,
-                           0x41, 0x41, 0x41, 0x41 };
-        uint8_t cf3[8] = { 0x23, 0x41, 0x41, 0x41,
-                           0x41, 0x41, 0x41, 0x41 };
-        uint8_t cf4[8] = { 0x24, 0x41, 0x41, 0x41,
-                           0x41, 0x41, 0x41, 0x41 };
-        uint8_t cf5[3] = { 0x25, 0x41, 0x41 };
+    } else if (pci == 3 && s->tcu_id_info_pending) {
+        uint8_t status = data[0] & 0x0f;
+        uint8_t block = dlc >= 2 ? data[1] : 0;
+        uint8_t stmin_ms = dlc >= 3 ? can_tcu_stmin_ms(data[2]) : 0;
+        unsigned sent = 0;
 
+        if (status == 1) {
+            can_log(s, "event=tcu-auto-flow-wait source=HU");
+            return;
+        }
+        if (status != 0) {
+            can_log(s, "event=tcu-auto-flow-abort source=HU status=%u"
+                    " length=%u", status, s->tcu_id_segment_len);
+            s->tcu_id_info_pending = false;
+            return;
+        }
         can_log(s, "event=tcu-auto-stmin source=HU stmin=0x%02x"
-                " interval_ms=%u", data[2], stmin_ms);
-        can_tcu_auto_reply_queue_delay_gap(s, "HU-ID_INFO-flow-control",
-                                           sizeof(cf1), cf1, stmin_ms,
-                                           stmin_ms);
-        can_tcu_auto_reply_queue_delay_gap(s,
-                                           "HU-ID_INFO-consecutive-frame",
-                                           sizeof(cf2), cf2, 2 * stmin_ms,
-                                           stmin_ms);
-        can_tcu_auto_reply_queue_delay_gap(s,
-                                           "HU-ID_INFO-consecutive-frame",
-                                           sizeof(cf3), cf3, 3 * stmin_ms,
-                                           stmin_ms);
-        can_tcu_auto_reply_queue_delay_gap(s,
-                                           "HU-ID_INFO-consecutive-frame",
-                                           sizeof(cf4), cf4, 4 * stmin_ms,
-                                           stmin_ms);
-        can_tcu_auto_reply_queue_delay_gap(s, "HU-ID_INFO-final-frame",
-                                           sizeof(cf5), cf5, 5 * stmin_ms,
-                                           stmin_ms);
-        s->tcu_id_info_pending = false;
+                " interval_ms=%u block=%u", data[2], stmin_ms, block);
+        while (s->tcu_id_info_offset < s->tcu_id_segment_len &&
+               (!block || sent < block)) {
+            unsigned n = MIN(7, s->tcu_id_segment_len - s->tcu_id_info_offset);
+            bool last = s->tcu_id_info_offset + n == s->tcu_id_segment_len;
+            uint8_t cf[8] = { 0x20 | (s->tcu_id_info_sequence & 0x0f) };
+
+            memcpy(cf + 1, s->tcu_id_segment + s->tcu_id_info_offset, n);
+            sent++;
+            can_tcu_auto_reply_queue_delay_gap(s,
+                sent == 1 ? "HU-ID_INFO-flow-control" :
+                last ? "HU-ID_INFO-final-frame" :
+                "HU-ID_INFO-consecutive-frame",
+                n + 1, cf, sent * stmin_ms, stmin_ms);
+            s->tcu_id_info_offset += n;
+            s->tcu_id_info_sequence++;
+        }
+        /* a block limit leaves the rest for the next flow-control frame */
+        s->tcu_id_info_pending =
+            s->tcu_id_info_offset < s->tcu_id_segment_len;
     } else if (pci == 1 && dlc == 8) {
         uint16_t length = ((data[0] & 0x0f) << 8) | data[1];
 
@@ -1105,6 +1199,9 @@ static void can_finalize(Object *obj)
         can_tcu_auto_reply_free(g_queue_pop_head(&s->tcu_auto_replies));
     }
     g_free(s->rx_seq);
+    g_free(s->tcu_id);
+    g_free(s->tcu_sim_id);
+    g_free(s->tcu_vin);
 }
 
 static char *can_rx_get(Object *obj, Error **errp)
@@ -1224,6 +1321,61 @@ static void can_load_rx_file(RenesasCANState *s, const char *path)
     g_strfreev(lines);
 }
 
+static void can_tcu_field_set(char **field, const char *name, size_t max,
+                              const char *value, Error **errp)
+{
+    size_t len = strlen(value);
+    size_t i;
+
+    if (len > max) {
+        error_setg(errp, "renesas-can: %s is at most %zu characters", name,
+                   max);
+        return;
+    }
+    for (i = 0; i < len; i++) {
+        if (!g_ascii_isgraph(value[i])) {
+            error_setg(errp, "renesas-can: %s must be printable ASCII"
+                       " without spaces", name);
+            return;
+        }
+    }
+    g_free(*field);
+    *field = len ? g_strdup(value) : NULL;
+}
+
+static char *can_tcu_id_get(Object *obj, Error **errp)
+{
+    return g_strdup(RENESAS_CAN(obj)->tcu_id ?: "");
+}
+
+static void can_tcu_id_set(Object *obj, const char *value, Error **errp)
+{
+    can_tcu_field_set(&RENESAS_CAN(obj)->tcu_id, "tcu-id", CAN_TCU_ID_LEN,
+                      value, errp);
+}
+
+static char *can_tcu_sim_id_get(Object *obj, Error **errp)
+{
+    return g_strdup(RENESAS_CAN(obj)->tcu_sim_id ?: "");
+}
+
+static void can_tcu_sim_id_set(Object *obj, const char *value, Error **errp)
+{
+    can_tcu_field_set(&RENESAS_CAN(obj)->tcu_sim_id, "sim-id",
+                      CAN_TCU_SIM_ID_LEN, value, errp);
+}
+
+static char *can_tcu_vin_get(Object *obj, Error **errp)
+{
+    return g_strdup(RENESAS_CAN(obj)->tcu_vin ?: "");
+}
+
+static void can_tcu_vin_set(Object *obj, const char *value, Error **errp)
+{
+    can_tcu_field_set(&RENESAS_CAN(obj)->tcu_vin, "vin", CAN_TCU_VIN_LEN,
+                      value, errp);
+}
+
 static void can_log_set(Object *obj, const char *path, Error **errp)
 {
     RenesasCANState *s = RENESAS_CAN(obj);
@@ -1269,6 +1421,10 @@ static void can_init(Object *obj)
     object_property_add(obj, "tcu-state-reply", "int",
                         can_tcu_state_reply_get, can_tcu_state_reply_set,
                         NULL, NULL);
+    object_property_add_str(obj, "tcu-id", can_tcu_id_get, can_tcu_id_set);
+    object_property_add_str(obj, "sim-id", can_tcu_sim_id_get,
+                            can_tcu_sim_id_set);
+    object_property_add_str(obj, "vin", can_tcu_vin_get, can_tcu_vin_set);
     object_property_add_str(obj, "can-log", NULL, can_log_set);
     object_property_add_str(obj, "can-replay", NULL, can_replay_set);
     memory_region_init_io(&s->iomem, obj, &can_ops, s, "renesas-can",

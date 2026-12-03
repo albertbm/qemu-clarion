@@ -62,6 +62,9 @@ the same command line is merged with the first.
 | `rx-seq` | write-only | schedule `DELAY_MS ID#DATA` frames on the virtual clock |
 | `tcu-auto-reply` | `on` | respond to HU CAN records using the virtual-time TCU test policy |
 | `tcu-state-reply` | `1` | synthetic value returned for HU `ReadTcuState`; `-1` disables it |
+| `tcu-id` | unset | TCU ID in the CAN `ID_INFO` reply, up to 20 characters; the Unit ID screen shows 12 |
+| `sim-id` | unset | SIM ID (ICCID) in the `ID_INFO` reply, up to 20 characters |
+| `vin` | unset | VIN in the `ID_INFO` reply, up to 17 characters |
 | `shcore` | `on` | `on` models synthetic CPUCOM startup and initialization-end; `init` keeps only initialization-end; `off` disables SH modeling |
 | `gps-lat` | `50.4501` | fix latitude in decimal degrees; writable at runtime with `qom-set` |
 | `gps-lon` | `30.5234` | fix longitude in decimal degrees; writable at runtime with `qom-set` |
@@ -282,6 +285,56 @@ of its consecutive-frame message receives `e0 <first-frame marker>`. The HU
 heartbeat `f0 23 0a 01 …` receives `f0 23 0a 02 00 00 00 00`. The default is
 on with `tcu=on`; `tcu=off` disables the responder. `tcu-state-reply` controls
 the synthetic response to `ReadTcuState`.
+
+The responder also sends the TCU's `ID_INFO` record (command `0x233`, bytes
+`46 6c`). `ComMid.exe` reads it at fixed offsets after the ISO-TP marker byte:
+
+| Offset | Length | Field |
+|---|---|---|
+| 0 | 2 | command and operation, `46 6c` |
+| 2 | 1 | status; anything but `00` makes the head unit drop the record |
+| 3 | 20 | TCU ID, ASCII; leading NUL bytes are skipped |
+| 23 | 20 | SIM ID (ICCID), ASCII, NUL-padded |
+| 43 | 17 | VIN, ASCII |
+
+That is 60 bytes, but `CAN.dll` gives the TCU channel (`0x62c`/`0x6ac`) a
+36-byte ISO-TP receive buffer. A first frame that announces more is answered
+with flow status 2 (`32 ff ...`, overflow) and the message is dropped. Longer
+records are split into segments instead. Every message starts with a marker
+byte:
+
+| Bits | Meaning |
+|---|---|
+| 7 | stream |
+| 6..4 | record number |
+| 3 | another segment follows |
+| 2..0 | segment index, from 0 |
+
+The head unit acknowledges each segment with `e0 <marker>` and joins the
+segments before `ComMid.exe` sees the record.
+
+With `tcu-id`, `sim-id` and `vin` all unset the reply is one 36-byte message
+whose 32 field bytes are `A`: the head unit shows SIM ID `AAAAAAAAAAAA` and
+masks the TCU ID, because the Unit ID Information screen puts a dash after
+the fourth character and has room for 12. A `tcu-id` and a `sim-id` of up to
+12 characters still fit one message. A longer `sim-id` or a `vin` sends the
+full record in two segments, 36 bytes with marker `x8` and 26 bytes with
+marker `x1`:
+
+```sh
+-M clarion-qy8,tcu-id=000000000000,sim-id=89000000000000000000,vin=SJNFAAZE0U0000000
+```
+
+The values are printable ASCII without spaces. They can be changed at runtime
+with `qom-set`, but the head unit asks for `ID_INFO` once during TCU start-up.
+
+The responder follows the head unit's flow control for these messages: status
+1 (wait) holds the consecutive frames, any other non-zero status drops them
+and logs `event=tcu-auto-flow-abort`, and a non-zero block size limits the
+frames sent before the next flow-control frame.
+
+QY7 does not use this responder. Its IDs come from the USB modem's
+`AT+XNAD_DCM_PARAMS_*` replies, which are fixed placeholders.
 
 ## 3. Serial ports and SD cards
 
