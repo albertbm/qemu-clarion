@@ -1833,6 +1833,7 @@ struct Qy8MachineState {
     bool tcu_auto_reply;
     int tcu_state_reply;
     char *tcu_ident[3];
+    bool tcu_ready;
 
     MemoryRegion flash;          /* only when flash is provided as ROM */
     DriveInfo *flash_drive;      /* -drive if=pflash: writable copy */
@@ -2800,6 +2801,8 @@ static void qy8_init(MachineState *machine)
                                  s->tcu_auto_reply, &error_fatal);
         object_property_set_int(OBJECT(s->can), "tcu-state-reply",
                                 s->tcu_state_reply, &error_fatal);
+        object_property_set_bool(OBJECT(s->can), "tcu-ready", s->tcu_ready,
+                                 &error_fatal);
         for (int i = 0; i < ARRAY_SIZE(qy8_tcu_ident_props); i++) {
             if (s->tcu_ident[i]) {
                 object_property_set_str(OBJECT(s->can),
@@ -3215,6 +3218,21 @@ static void qy8_tcu_state_reply_set(Object *obj, Visitor *v,
     }
 }
 
+static bool qy8_tcu_ready_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->tcu_ready;
+}
+
+static void qy8_tcu_ready_set(Object *obj, bool value, Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    s->tcu_ready = value;
+    if (s->can) {
+        object_property_set_bool(OBJECT(s->can), "tcu-ready", value, errp);
+    }
+}
+
 static char *qy8_tcu_ident_get(Object *obj, int i, Error **errp)
 {
     return g_strdup(QY8_MACHINE(obj)->tcu_ident[i] ?: "");
@@ -3440,6 +3458,10 @@ static void qy8_machine_instance_init(Object *obj)
                         NULL, NULL);
     object_property_set_description(obj, "tcu-state-reply",
         "return a configured TCU state for HU ReadTcuState; -1 disables it");
+    object_property_add_bool(obj, "tcu-ready", qy8_tcu_ready_get,
+                             qy8_tcu_ready_set);
+    object_property_set_description(obj, "tcu-ready",
+        "report GSM service and answer the upload-permit settings");
     object_property_add_str(obj, "tcu-id", qy8_tcu_id_get, qy8_tcu_id_set);
     object_property_set_description(obj, "tcu-id",
         "TCU ID in the CAN ID_INFO reply, up to 20 characters");

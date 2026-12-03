@@ -62,6 +62,7 @@ the same command line is merged with the first.
 | `rx-seq` | write-only | schedule `DELAY_MS ID#DATA` frames on the virtual clock |
 | `tcu-auto-reply` | `on` | respond to HU CAN records using the virtual-time TCU test policy |
 | `tcu-state-reply` | `1` | synthetic value returned for HU `ReadTcuState`; `-1` disables it |
+| `tcu-ready` | `off` | report GSM service and subscribed services, and answer the upload-permit settings |
 | `tcu-id` | unset | TCU ID in the CAN `ID_INFO` reply, up to 20 characters; the Unit ID screen shows 12 |
 | `sim-id` | unset | SIM ID (ICCID) in the `ID_INFO` reply, up to 20 characters |
 | `vin` | unset | VIN in the `ID_INFO` reply, up to 17 characters |
@@ -332,6 +333,31 @@ The responder follows the head unit's flow control for these messages: status
 1 (wait) holds the consecutive frames, any other non-zero status drops them
 and logs `event=tcu-auto-flow-abort`, and a non-zero block size limits the
 frames sent before the next flow-control frame.
+
+Records are named by an 11-bit function ID and a 4-bit operation packed into
+the two bytes after the marker (`ID << 5 | operation`): operation `0` sets,
+`1` reads, `c` answers either and `d` is a notice. `ID_INFO` is `0x233`
+operation `c`.
+
+`tcu-ready=on` makes the responder act like a registered TCU with coverage.
+After the head unit acknowledges the ID record, and again after each
+`ReadTcuState`, it sends two notices:
+
+| Bytes after the marker | Function | Meaning |
+|---|---|---|
+| `20 6d 00 00 01 14` | `0x103` status | GSM in service, RSSI 20 of 31 |
+| `20 8d e0` | `0x104` provision | all three service bits set |
+
+It also answers the two upload-permit settings and the probe delete request,
+which otherwise get only the `e0` acknowledgement and fail on the head unit
+with "unknown error". Both permits start as on and follow what the head unit
+sets:
+
+| Head unit sends | Function | Reply |
+|---|---|---|
+| `48 00 <v>` / `48 01` | `0x240` driver info upload permit, set / read | `48 0c 00 <v>` |
+| `48 80 <v>` / `48 81` | `0x244` probe upload permit, set / read | `48 8c 00 <v>` |
+| `48 a0` | `0x245` probe info delete | `48 ac 00` |
 
 QY7 does not use this responder. Its IDs come from the USB modem's
 `AT+XNAD_DCM_PARAMS_*` replies, which are fixed placeholders.

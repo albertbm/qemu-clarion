@@ -108,6 +108,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(RenesasCANState, RENESAS_CAN)
 #define CAN_TCU_SEGMENT_LEN 36      /* marker byte and 35 record bytes */
 #define CAN_TCU_MARKER_MORE 0x08
 
+/*
+ * Records are named by an 11-bit function ID and a 4-bit operation packed
+ * into two bytes: 0 sets, 1 reads, c answers either, d is a notice.
+ */
+#define CAN_TCU_OP_SET      0x0
+#define CAN_TCU_OP_GET      0x1
+#define CAN_TCU_OP_REPLY    0xc
+#define CAN_TCU_OP_NOTICE   0xd
+#define CAN_TCU_FID_STATUS          0x103   /* GSM service and RSSI */
+#define CAN_TCU_FID_PROVISION       0x104   /* subscribed services */
+#define CAN_TCU_FID_DRIVER_UPLOAD   0x240   /* driver info upload permit */
+#define CAN_TCU_FID_PROBE_UPLOAD    0x244   /* probe upload permit */
+#define CAN_TCU_FID_PROBE_DELETE    0x245
+#define CAN_TCU_RSSI        20              /* of 31 */
+
 #define CAN_CTLR        0x840   /* Control Register, 16 bits              */
 #define CAN_STR         0x842   /* Status Register, 16 bits, read-only    */
 
@@ -233,6 +248,9 @@ struct RenesasCANState {
     char *tcu_id;
     char *tcu_sim_id;
     char *tcu_vin;
+    bool tcu_ready;
+    bool tcu_driver_upload;
+    bool tcu_probe_upload;
     uint8_t tcu_id_record[CAN_TCU_RECORD_LEN];
     uint8_t tcu_id_record_len;
     uint8_t tcu_id_record_sent;
@@ -665,6 +683,8 @@ static void can_reset_hold(Object *obj, ResetType type)
     s->tcu_version_marker = 0;
     s->tcu_id_marker = 0;
     s->tcu_id_info_pending = false;
+    s->tcu_driver_upload = true;
+    s->tcu_probe_upload = true;
 }
 
 /*
@@ -862,6 +882,71 @@ static uint8_t can_tcu_stmin_ms(uint8_t stmin)
     return 0;
 }
 
+/* Queue one single-frame record under the next record number. */
+static void can_tcu_record_queue(RenesasCANState *s, const char *trigger,
+                                 uint16_t fid, uint8_t op,
+                                 const uint8_t *payload, uint8_t len,
+                                 int64_t delay_ms)
+{
+    uint8_t frame[8] = {
+        len + 3, (s->tcu_next_sequence & 7) << 4,
+        fid >> 3, (fid & 7) << 5 | op,
+    };
+
+    assert(len <= 4);
+    memcpy(frame + 4, payload, len);
+    can_tcu_auto_reply_queue_delay(s, trigger, sizeof(frame), frame,
+                                   delay_ms);
+    s->tcu_next_sequence = (s->tcu_next_sequence + 1) & 7;
+}
+
+/* What a registered TCU with coverage reports without being asked. */
+static void can_tcu_ready_notices(RenesasCANState *s, int64_t delay_ms)
+{
+    const uint8_t status[4] = { 0, 0, 1, CAN_TCU_RSSI };
+    const uint8_t provision[1] = { 0xe0 };
+
+    can_tcu_record_queue(s, "TCU-status-notice", CAN_TCU_FID_STATUS,
+                         CAN_TCU_OP_NOTICE, status, sizeof(status), delay_ms);
+    can_tcu_record_queue(s, "TCU-provision-notice", CAN_TCU_FID_PROVISION,
+                         CAN_TCU_OP_NOTICE, provision, sizeof(provision),
+                         delay_ms + 40);
+}
+
+/* Answer the upload-permit settings; payload is a status byte and the value. */
+static void can_tcu_ready_request(RenesasCANState *s, const uint8_t *record,
+                                  uint8_t len)
+{
+    uint16_t fid = record[0] << 3 | record[1] >> 5;
+    uint8_t op = record[1] & 0x0f;
+    uint8_t reply[2] = { 0, 0 };
+    bool *permit;
+
+    if (op != CAN_TCU_OP_SET && op != CAN_TCU_OP_GET) {
+        return;
+    }
+    switch (fid) {
+    case CAN_TCU_FID_DRIVER_UPLOAD:
+        permit = &s->tcu_driver_upload;
+        break;
+    case CAN_TCU_FID_PROBE_UPLOAD:
+        permit = &s->tcu_probe_upload;
+        break;
+    case CAN_TCU_FID_PROBE_DELETE:
+        can_tcu_record_queue(s, "HU-probe-delete", fid, CAN_TCU_OP_REPLY,
+                             reply, 1, 20);
+        return;
+    default:
+        return;
+    }
+    if (op == CAN_TCU_OP_SET && len >= 3) {
+        *permit = record[2] != 0;
+    }
+    reply[1] = *permit;
+    can_tcu_record_queue(s, "HU-upload-permit", fid, CAN_TCU_OP_REPLY,
+                         reply, sizeof(reply), 20);
+}
+
 static void can_tcu_id_record_build(RenesasCANState *s)
 {
     uint8_t *field = s->tcu_id_record + 3;
@@ -994,6 +1079,12 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                                                sizeof(state_reply),
                                                state_reply, 200);
                 s->tcu_next_sequence = (s->tcu_next_sequence + 1) & 0x0f;
+                if (s->tcu_ready) {
+                    can_tcu_ready_notices(s, 240);
+                }
+            }
+            if (s->tcu_ready && length >= 3) {
+                can_tcu_ready_request(s, data + 2, length - 1);
             }
         }
     } else if (pci == 0xe && dlc >= 2) {
@@ -1019,6 +1110,13 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                    marker == s->tcu_id_segment_marker &&
                    s->tcu_id_record_sent < s->tcu_id_record_len) {
             can_tcu_id_segment_start(s, "HU-ID_INFO-segment-ACK");
+        } else if (s->tcu_response_stage == 7 && !s->tcu_id_info_pending &&
+                   marker == s->tcu_id_segment_marker) {
+            /* the whole ID record is in; report service next */
+            s->tcu_response_stage = 8;
+            if (s->tcu_ready) {
+                can_tcu_ready_notices(s, 20);
+            }
         }
     } else if (pci == 3 && s->tcu_id_info_pending) {
         uint8_t status = data[0] & 0x0f;
@@ -1245,6 +1343,16 @@ static void can_tcu_state_reply_set(Object *obj, Visitor *v,
     s->tcu_state_reply = (int)value;
 }
 
+static bool can_tcu_ready_get(Object *obj, Error **errp)
+{
+    return RENESAS_CAN(obj)->tcu_ready;
+}
+
+static void can_tcu_ready_set(Object *obj, bool value, Error **errp)
+{
+    RENESAS_CAN(obj)->tcu_ready = value;
+}
+
 static void can_replay_tick(void *opaque)
 {
     CanRxReplay *r = opaque;
@@ -1421,6 +1529,8 @@ static void can_init(Object *obj)
     object_property_add(obj, "tcu-state-reply", "int",
                         can_tcu_state_reply_get, can_tcu_state_reply_set,
                         NULL, NULL);
+    object_property_add_bool(obj, "tcu-ready", can_tcu_ready_get,
+                             can_tcu_ready_set);
     object_property_add_str(obj, "tcu-id", can_tcu_id_get, can_tcu_id_set);
     object_property_add_str(obj, "sim-id", can_tcu_sim_id_get,
                             can_tcu_sim_id_set);
