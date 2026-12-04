@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Play a recorded track into a running QY8 so the unit sees a moving car.
+
+    qy8drive SOCK TRACK.csv|TRACK.gpx [--from HH:MM:SS] [--to HH:MM:SS]
+             [--speedup N] [--hold S] [--shots DIR] [--every S]
+             [--reverse-until HH:MM:SS] [--no-yaw] [--yaw-smooth S]
+             [--gps off|on]
+
+Needs a boot with qy8boot -d: the wheel-pulse plugin reads km/h from SOCK.speed,
+paced on the guest clock. --gps (default off) decides whether the built-in
+u-blox model gets fed at all. off: no qom-set on gps-lat/gps-lon/gps-course, so
+the unit sees no usable fix and positions purely by dead reckoning; rows are
+paced on host time, as the guest clock now tracks it. The unit must already be
+sitting at the track's first point (its retained position, or set with
+Adjust Current Location) since nothing will snap it there. on: the model is
+moved once a guest second (every second fix of the 2 Hz model, read off
+gps-epoch, so slow emulation does not stretch the track) - today's behaviour.
+Points are interpolated to 1 Hz; course always comes from the positions, speed
+from the track when it has one. --speedup N plays N times faster and reports N
+times the speed, so pulses and fixes still agree. --hold stands at the first
+point for S seconds first. --shots screendumps every --every seconds (10).
+With --gps on, the fix is what moves; whether the car icon follows is up to
+the unit.
+
+SOCK.speed also carries a yaw rate in deg/s (positive right), from the
+track's course change, smoothed over --yaw-smooth seconds (3) and zero below
+3 km/h, where GPS course is noise. qy8sns turns it into the gyro word, so the
+car turns with the road under dead reckoning. --no-yaw sends 0.
+
+Sets the car in D with the brake off at the start (the "reverse" and
+"parkbrake" machine properties). The track's own GPS course does not say
+whether the car was moving backwards, so --reverse-until holds "reverse"
+engaged up to that track time for the part of the drive that was a reverse.
+
+Tracks: an OpenCARWINGS dot file (GPS time, GPS Position, GPS Speed columns),
+a plain CSV of time,lat,lon[,kmh] with time in seconds or HH:MM:SS, or a GPX
+with <trkpt> times.
+"""
+import argparse, csv, json, math, os, re, socket, sys, time
+from datetime import datetime
+
+
+def secs(t):
+    t = t.strip()
+    if re.fullmatch(r'-?\d+(\.\d+)?', t):
+        return float(t)
+    m = re.search(r'(\d\d):(\d\d):(\d\d(?:\.\d+)?)', t)
+    if not m:
+        raise ValueError(f'no time in {t!r}')
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+
+
+def load(path):
+    """[(t, lat, lon, kmh or None)] sorted by time."""
+    pts = []
+    if path.endswith('.gpx'):
+        text = open(path).read()
+        for m in re.finditer(r'<trkpt[^>]*?lat="([-\d.]+)"[^>]*?lon="([-\d.]+)".*?<time>([^<]+)</time>',
+                             text, re.S):
+            pts.append((secs(m[3]), float(m[1]), float(m[2]), None))
+    else:
+        rows = list(csv.reader(open(path)))
+        head = rows[0]
+        if 'GPS Position' in head:
+            it, ip, isp = head.index('GPS time'), head.index('GPS Position'), head.index('GPS Speed')
+            for r in rows[1:]:
+                if len(r) > ip and r[ip]:
+                    la, lo = r[ip].split(',')
+                    pts.append((secs(r[it]), float(la), float(lo), float(r[isp]) if r[isp] else None))
+        else:
+            for r in rows:
+                try:
+                    pts.append((secs(r[0]), float(r[1]), float(r[2]),
+                                float(r[3]) if len(r) > 3 and r[3] else None))
+                except (ValueError, IndexError):
+                    pass          # header or junk line
+    pts.sort()
+    return [p for i, p in enumerate(pts) if i == 0 or p[0] > pts[i - 1][0]]
+
+
+def metres(a, b):
+    mx = 111320.0 * math.cos(math.radians((a[0] + b[0]) / 2))
+    return (b[1] - a[1]) * mx, (b[0] - a[0]) * 110540.0
+
+
+def resample(pts):
+    """1 Hz rows (lat, lon, kmh, course)."""
+    out, course = [], 0.0
+    for a, b in zip(pts, pts[1:]):      # a standing start faces the way it will leave
+        dx, dy = metres(a[1:3], b[1:3])
+        if math.hypot(dx, dy) > 1.0:
+            course = math.degrees(math.atan2(dx, dy)) % 360
+            break
+    t, end, i = pts[0][0], pts[-1][0], 0
+    while t <= end:
+        while i + 2 < len(pts) and pts[i + 1][0] <= t:
+            i += 1
+        a, b = pts[i], pts[i + 1]
+        f = 0.0 if b[0] == a[0] else (t - a[0]) / (b[0] - a[0])
+        lat, lon = a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f
+        dx, dy = metres(a[1:3], b[1:3])
+        d = math.hypot(dx, dy)
+        if d > 1.0:       # keep the last course while standing still
+            course = math.degrees(math.atan2(dx, dy)) % 360
+        if a[3] is not None and b[3] is not None:
+            kmh = a[3] + (b[3] - a[3]) * f
+        else:
+            kmh = d / (b[0] - a[0]) * 3.6 if b[0] > a[0] else 0.0
+        out.append((lat, lon, kmh, course))
+        t += 1
+    return out
+
+
+def yaw_rates(rows, smooth):
+    """deg/s per 1 Hz row, positive turning right."""
+    n = len(rows)
+    raw = [0.0] * n
+    for i in range(n):
+        a, b = rows[max(i - 1, 0)], rows[min(i + 1, n - 1)]
+        span = min(i + 1, n - 1) - max(i - 1, 0)
+        if span and min(a[2], b[2], rows[i][2]) >= 3.0:
+            raw[i] = ((b[3] - a[3] + 180) % 360 - 180) / span
+    h = max(0, int(smooth) // 2)
+    return [sum(raw[max(0, i - h):i + h + 1]) / len(raw[max(0, i - h):i + h + 1])
+            for i in range(n)]
+
+
+class Qmp:
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(path)
+        self.f = self.s.makefile('rw')
+        json.loads(self.f.readline())
+        self.cmd('qmp_capabilities')
+
+    def cmd(self, c, **a):
+        self.f.write(json.dumps({'execute': c, 'arguments': a}) + '\n')
+        self.f.flush()
+        while True:
+            r = json.loads(self.f.readline())
+            if 'error' in r:
+                raise RuntimeError(f'{c}: {r["error"]["desc"]}')
+            if 'return' in r:
+                return r['return']
+
+    def epoch(self):
+        return int(self.cmd('qom-get', path='/machine', property='gps-epoch'))
+
+    def put(self, lat, lon, kmh, course):
+        for k, v in (('gps-lat', f'{lat:.7f}'), ('gps-lon', f'{lon:.7f}'),
+                     ('gps-speed', f'{kmh / 1.852:.2f}'), ('gps-course', f'{course % 360:.1f}')):
+            self.cmd('qom-set', path='/machine', property=k, value=v)
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__.split('\n\n')[1])
+    ap.add_argument('sock')
+    ap.add_argument('track')
+    ap.add_argument('--from', dest='t0')
+    ap.add_argument('--to', dest='t1')
+    ap.add_argument('--speedup', type=float, default=1.0)
+    ap.add_argument('--hold', type=float, default=0.0)
+    ap.add_argument('--shots')
+    ap.add_argument('--every', type=float, default=10.0)
+    ap.add_argument('--reverse-until', dest='rev_until',
+                     help='hold the RV input engaged from the start until this '
+                          'track time, then release it (qy8drive cannot tell '
+                          'reverse from the GPS track alone)')
+    ap.add_argument('--no-yaw', action='store_true', help='send a zero yaw rate')
+    ap.add_argument('--yaw-smooth', type=float, default=3.0)
+    ap.add_argument('--gps', choices=['off', 'on'], default='off',
+                     help='feed the u-blox model a fix (on), or leave it unfed '
+                          'so the unit has no usable fix and dead-reckons alone '
+                          '(off, default)')
+    o = ap.parse_args()
+
+    pts = load(o.track)
+    if o.t0:
+        pts = [p for p in pts if p[0] >= secs(o.t0)]
+    if o.t1:
+        pts = [p for p in pts if p[0] <= secs(o.t1)]
+    if len(pts) < 2:
+        sys.exit('fewer than two points in the window')
+    row_t0 = pts[0][0]
+    rows = resample(pts)
+    yaws = [0.0] * len(rows) if o.no_yaw else yaw_rates(rows, o.yaw_smooth)
+    q = Qmp(o.sock)
+    if o.gps == 'on' and not q.cmd('qom-get', path='/machine', property='gps'):
+        sys.exit('--gps on needs a boot with gps on (qy8boot -G on)')
+    rev_until = secs(o.rev_until) if o.rev_until else None
+    in_reverse = rev_until is not None and rev_until > row_t0
+    q.cmd('qom-set', path='/machine', property='parkbrake', value=False)
+    q.cmd('qom-set', path='/machine', property='reverse', value=in_reverse)
+    speedfile = o.sock + '.speed'
+    if not os.path.exists(speedfile):
+        print(f'no {speedfile}: no wheel pulses (boot with qy8boot -d)', file=sys.stderr)
+    if o.shots:
+        os.makedirs(o.shots, exist_ok=True)
+
+    def speed(kmh, yaw=0.0):
+        if os.path.exists(speedfile):
+            with open(speedfile + '.tmp', 'w') as f:
+                f.write(f'{kmh:.2f} {yaw:.3f}\n')
+            os.replace(speedfile + '.tmp', speedfile)
+
+    def shot(tag):
+        if o.shots:
+            p = os.path.abspath(os.path.join(o.shots, f'{tag}.png'))
+            q.cmd('human-monitor-command', **{'command-line': f'screendump {p} -f png'})
+
+    gps = o.gps == 'on'
+    print(f'{len(rows)} s of track, {len(pts)} points, speedup {o.speedup:g}, '
+          f'gps {o.gps}', flush=True)
+    lat, lon, _, crs = rows[0]
+    if gps:
+        q.put(lat, lon, 0, crs)
+    speed(0)
+    start = time.monotonic()
+    next_shot = 0.0
+    while time.monotonic() - start < o.hold:
+        el = time.monotonic() - start
+        if el >= next_shot:
+            shot(f'hold{int(el):04d}')
+            next_shot += o.every
+        time.sleep(1)
+
+    step = 1.0 / o.speedup
+    # with gps on, the model sends 2 fixes per guest second; pace rows on them,
+    # not on host time. With gps off there is no epoch to read, so pace on host
+    # time instead (the guest clock now tracks it closely enough).
+    e0 = q.epoch() if gps else 0
+    t_run = time.monotonic()
+    t = t_run
+    next_shot = 0.0
+    for i in range(0, len(rows)):
+        lat, lon, kmh, crs = rows[i]
+        if in_reverse and row_t0 + i >= rev_until:
+            q.cmd('qom-set', path='/machine', property='reverse', value=False)
+            in_reverse = False
+        if gps:
+            q.put(lat, lon, kmh * o.speedup, crs)
+        speed(kmh * o.speedup, yaws[i] * o.speedup)
+        if i * step >= next_shot:
+            shot(f't{i:04d}')
+            next_shot += o.every
+            fix = f'fix {q.epoch() - e0}' if gps else 'gps off'
+            print(f't {i:4d} s  {lat:.6f},{lon:.6f}  {kmh:5.1f} km/h  {crs:5.1f} deg'
+                  f'  {yaws[i]:+5.1f} deg/s  {fix}'
+                  f'  host {time.monotonic() - t_run:.0f} s', flush=True)
+        if gps:
+            while q.epoch() < e0 + round(2 * (i + 1) * step):
+                time.sleep(0.05)
+        else:
+            t += step
+            time.sleep(max(0.0, t - time.monotonic()))
+    if gps:
+        q.put(lat, lon, 0, crs)
+    speed(0)
+    shot('end')
+    print('done', flush=True)
+
+
+if __name__ == '__main__':
+    main()

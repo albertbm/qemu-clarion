@@ -1,0 +1,252 @@
+#!/bin/bash
+# Short front end for qy8boot.sh: unit/variant presets instead of a long flag line.
+#
+#   qy8boot UNIT [VARIANT] [extra qy8boot.sh flags...]
+#   qy8boot CARD [extra qy8boot.sh flags...]
+#   qy8boot --list
+#
+# CARD is a path, or a name/prefix of one image in ~/cards/builds, ~/cards/bases or
+# /Volumes/ABM/originals (IS-085). An exact name wins; otherwise the first of those
+# directories with a match is used, and an ambiguous prefix lists the matches and exits 1.
+# The unit follows the card: IS-NNN-ZE0/ZE1/ME0 names map to qy8202na/qy8602nb/qy8202pb,
+# any other card by its NK2 app version against each preset's NAND. -n overrides the NAND.
+# Shared with qy7boot: -n -H -p -k -v -w -s -t --list --dry. -G here is off|on|LAT,LON.
+# -I <12 digits> gives the emulated unit its own Unit ID (work-dir NAND only).
+# Emulated identities are the default: ~/.config/qy8boot/emulated-ids gives each unit a fake
+# Unit ID (-I) and fake TCU/SIM/VIN (tcu-ready=on). --real-ids boots the dump's own ID. A unit
+# with no line there boots only with --real-ids or -M tcu=off, so a real ID can't go out by accident.
+# -M tcu=off also pulls GPIO port 10 low, which stops CAN.dll doing M-CAN and kills the AZE0 bezel
+# keys, so tcu=off adds gpio-port10=on unless you set gpio-port10 yourself.
+# --keys adds can-log=<workdir>/can.log (unless given) and runs the M-CAN panel responder
+# (sim/mcankey.py serve) in the background, log in <workdir>/mcankey.log.
+# It stops when QEMU exits. Send a key with: python3 .../mcankey.py <qmp sock> map
+#
+# --car runs the vehicle sub CPU (sim/carsim.py) on serial SCI6, so the
+# Energy Information screen has range, SOC and gear instead of ****. It sets QY8_SCI6 to the
+# per-unit socket /tmp/carsim-<unit>.sock, starts carsim in the background (log <workdir>/carsim.log,
+# pid <workdir>/carsim.pid) and stops it with QEMU, on Ctrl-C and on engine failure.
+# carsim args: --car uses QY8_CARSIM_ARGS if set, else "--soc 65 --range 120 --ready --gear P".
+# --car="ARGS" replaces that whole string, e.g. --car="--soc 30 --range 50 --ready --gear D".
+# --unit, --sci6, --qmp and --log are added for you. --car and --keys work together.
+#
+# Defaults: -g -w /Volumes/ABM/work/<unit>[-<variant>] -s /tmp/<unit>.qmp -t 3600,
+# plus the unit's card and NAND. Extra flags pass through to qy8boot.sh and override
+# the defaults (later wins); a bare path among them overrides the card. --dry prints
+# the qy8boot.sh and launcher commands instead of running them. Quiet by default
+# (summary line, work dir, final state); pass -v through to show everything.
+#
+# Unit presets (card/NAND paths) are not in this repo. They live in
+# ~/.config/qy8boot/units, same five-field format as units.example beside this script.
+set -e
+
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+ENGINE="$HERE/qy8boot.sh"
+CONF=~/.config/qy8boot/units
+
+[ -f "$CONF" ] || {
+  echo "no $CONF - copy $HERE/units.example there and fill in your card/NAND paths" >&2
+  exit 1
+}
+PRESETS=$'\n'"$(grep -v '^[[:space:]]*#' "$CONF")"
+
+list_units() {
+  local last=
+  while read -r unit variant _card _nand _extra; do
+    [ -z "$unit" ] && continue
+    if [ "$unit" != "$last" ]; then
+      [ -n "$last" ] && echo
+      printf '%s' "$unit"
+      last=$unit
+    fi
+    printf ' %s' "$variant"
+  done <<< "$PRESETS"
+  echo
+}
+
+DIRS=(~/cards/builds ~/cards/bases /Volumes/ABM/originals)
+cards_in() { local f; for f in "$1"/IS-*.img "$1"/ze?_qy8*.img "$1"/me?_qy8*.img; do [ -f "$f" ] && echo "$f"; done; return 0; }
+
+list_cards() {
+  local d f
+  for d in "${DIRS[@]}"; do
+    while read -r f; do [ -n "$f" ] && echo "  ${f/#$HOME/~}"; done < <(cards_in "$d")
+  done
+}
+
+# resolve_card SPEC: sets CARD_PATH, or prints the problem and returns 1
+resolve_card() {
+  local spec=$1 d f M=()
+  if [ -f "$spec" ]; then CARD_PATH=$(cd "$(dirname "$spec")" && pwd)/$(basename "$spec"); return 0; fi
+  for d in "${DIRS[@]}"; do
+    for f in "$d/$spec.img" "$d/$spec"; do [ -f "$f" ] && { CARD_PATH=$f; return 0; }; done
+  done
+  for d in "${DIRS[@]}"; do
+    while read -r f; do [[ $(basename "$f") == "$spec"* ]] && M+=("$f"); done < <(cards_in "$d")
+    [ ${#M[@]} -gt 0 ] && break
+  done
+  [ ${#M[@]} -gt 0 ] || { echo "no card matches '$spec' in ${DIRS[*]}" >&2; return 1; }
+  [ ${#M[@]} -eq 1 ] || { echo "'$spec' is ambiguous:" >&2; printf '  %s\n' "${M[@]}" >&2; return 1; }
+  CARD_PATH=${M[0]}
+}
+
+# unit_for_card PATH: prints the preset unit id for a card
+unit_for_card() {
+  case $(basename "$1") in
+    IS-*-ZE0-*) echo qy8202na; return ;;
+    IS-*-ZE1-*) echo qy8602nb; return ;;
+    IS-*-ME0-*) echo qy8202pb; return ;;
+  esac
+  PRESETS=$PRESETS python3 -I - "$1" <<'PY' 2>/dev/null
+import os, re, sys
+def app(path, off):
+    with open(path, 'rb') as f:
+        f.seek(off + 0x16); b = f.read(0x1a)
+    s = b.split(b'\0')[0].split(b'\xff')[0].decode('latin1')
+    return s if re.fullmatch(r'G2\d\d[A-Z]{4}\.\d{3}', s) else ''
+want = app(sys.argv[1], 0x04d00000)
+if want:
+    for line in os.environ['PRESETS'].splitlines():
+        f = line.split()
+        if len(f) >= 4 and os.path.exists(f[3]) and app(f[3], 0xac0000) == want:
+            print(f[0]); break
+PY
+}
+
+[ $# -eq 0 ] && { list_units; echo; echo "cards:"; list_cards; exit 0; }
+case $1 in
+  --list) list_units; echo; echo "cards:"; list_cards; exit 0 ;;
+  -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+esac
+
+# --dry may come anywhere, even before the card
+ARGS=(); DRY=
+for a in "$@"; do case $a in --dry) DRY=1 ;; --real-ids) REALIDS=1 ;; --keys) KEYS=1 ;; --car) CAR=1 ;; --car=*) CAR=1; CARARGS=${a#--car=} ;; *) ARGS+=("$a") ;; esac; done
+set -- "${ARGS[@]}"
+[ $# -gt 0 ] || { echo "--dry needs a unit or card" >&2; exit 1; }
+
+UNIT=$1; shift
+CARD_FROM_NAME=
+if ! grep -q "^$UNIT " <<< "$PRESETS" && [[ $UNIT != -* ]]; then
+  resolve_card "$UNIT" || exit 1
+  CARD_FROM_NAME=$CARD_PATH
+  UNIT=$(unit_for_card "$CARD_PATH")
+  [ -n "$UNIT" ] || { echo "cannot tell the unit for $CARD_PATH; give a unit or -n" >&2; exit 1; }
+  echo "card $(basename "$CARD_PATH")  unit $UNIT"
+fi
+grep -q "^$UNIT " <<< "$PRESETS" || { echo "unknown unit $UNIT (qy8boot --list)" >&2; exit 1; }
+
+DEFAULT_VARIANT=$(awk -v u="$UNIT" '$1==u{print $2; exit}' <<< "$PRESETS")
+VARIANT=$DEFAULT_VARIANT
+EXPLICIT_VARIANT=
+if [ -n "$1" ] && [[ $1 != -* ]] && grep -q "^$UNIT $1 " <<< "$PRESETS"; then
+  VARIANT=$1; EXPLICIT_VARIANT=1; shift
+fi
+
+read -r _u _v CARD NAND EXTRA <<< "$(awk -v u="$UNIT" -v v="$VARIANT" '$1==u && $2==v' <<< "$PRESETS")"
+[ -z "$CARD_FROM_NAME" ] || CARD=$CARD_FROM_NAME
+[ "$EXTRA" = "-" ] && EXTRA=
+
+ARGS=("$@")
+
+# a bare (non-flag) token among the extras overrides the card; flags that take
+# a value (n m b w s t G M I) must skip their own argument so it isn't mistaken for one
+PASS=(); SKIPVAL=
+for a in "${ARGS[@]}"; do
+  if [ -n "$SKIPVAL" ]; then PASS+=("$a"); SKIPVAL=; continue; fi
+  case $a in
+    -n|-m|-b|-w|-s|-t|-G|-M|-I) PASS+=("$a"); SKIPVAL=1 ;;
+    -*) PASS+=("$a") ;;
+    *) if [ -f "$a" ]; then CARD=$a; else resolve_card "$a" || exit 1; CARD=$CARD_PATH; fi ;;
+  esac
+done
+
+W=/Volumes/ABM/work/$UNIT${EXPLICIT_VARIANT:+-$VARIANT}
+SOCK=/tmp/$UNIT.qmp
+
+# collect every -M (qy8boot.sh keeps only the last one) and add the emulated identity
+IDS=${QY8_IDS:-$HOME/.config/qy8boot/emulated-ids}
+TOK=(); [ -n "$EXTRA" ] && TOK+=($EXTRA); TOK+=("${PASS[@]}")
+OUT=(); MP=(); HAS_I=; i=0
+while [ $i -lt ${#TOK[@]} ]; do
+  t=${TOK[$i]}
+  if [ "$t" = -M ]; then MP+=("${TOK[$((i+1))]}"); i=$((i+2)); continue; fi
+  [ "$t" = -I ] && HAS_I=1
+  OUT+=("$t"); i=$((i+1))
+done
+MPS=$(IFS=,; echo "${MP[*]}")
+if [ -z "$REALIDS" ]; then
+  ID=$(awk -v u="$UNIT" '!/^#/ && $1==u {print $3, $4, $5, $6; exit}' "$IDS" 2>/dev/null || true)
+  if [ -n "$ID" ]; then
+    read -r NAVI TCUID SIMID VIN <<< "$ID"
+    [ -n "$HAS_I" ] || OUT+=(-I "$NAVI")
+    case ",$MPS," in
+      *,tcu=off,*|*,tcu-id=*) ;;
+      *) MPS="tcu-ready=on,tcu-id=$TCUID,sim-id=$SIMID,vin=$VIN${MPS:+,$MPS}" ;;
+    esac
+    echo "emulated ids: unit ${NAVI:0:4}-${NAVI:4}, TCU $TCUID, VIN $VIN (--real-ids for the dump's own)"
+  else
+    case ",$MPS," in
+      *,tcu=off,*) ;;
+      *) echo "no emulated ids for $UNIT in $IDS: add a line there, or boot with --real-ids or -M tcu=off" >&2; exit 1 ;;
+    esac
+  fi
+else
+  echo "real ids: the dump's own Unit ID and the fake TCU's defaults"
+fi
+case ",$MPS," in
+  *,tcu=off,*) case ",$MPS," in *,gpio-port10=*) ;; *) MPS="${MPS:+$MPS,}gpio-port10=on" ;; esac ;;
+esac
+# sim tools: next to this script in sim/, else the old work-tree paths
+simtool() { if [ -f "$HERE/sim/$1" ]; then echo "$HERE/sim/$1"; else echo "$2/$1"; fi; }
+MCANKEY=${QY8_MCANKEY:-$(simtool mcankey.py /Volumes/ABM/work/carsim)}
+CANLOG=$W/can.log
+CARSIM=${QY8_CARSIM:-$(simtool carsim.py /Volumes/ABM/work/carsim)}
+CARSOCK=/tmp/carsim-$UNIT.sock
+CARARGS=${CARARGS-${QY8_CARSIM_ARGS:---soc 65 --range 120 --ready --gear P}}
+CARCMD=(python3 "$CARSIM" --unit "$UNIT" --sci6 "$CARSOCK" --qmp "$SOCK" --log "$W/carsim.log" $CARARGS)
+if [ -n "$KEYS" ]; then
+  case ",$MPS," in *,can-log=*) CANLOG=$(sed -n 's/.*\(^\|,\)can-log=\([^,]*\).*/\2/p' <<< "$MPS") ;; *) MPS="${MPS:+$MPS,}can-log=$CANLOG" ;; esac
+fi
+[ -n "$MPS" ] && OUT+=(-M "$MPS")
+
+CMD=("$ENGINE" "$CARD" -g -w "$W" -s "$SOCK" -t 3600 -n "$NAND")
+CMD+=("${OUT[@]}")
+
+if [ -n "$DRY" ]; then
+  [ -z "$CAR" ] || echo "QY8_SCI6=unix:$CARSOCK,server=on,wait=off (exported for the engine)"
+  printf '%q ' "${CMD[@]}"; echo
+  [ -z "$KEYS" ] || echo "python3 $MCANKEY $SOCK serve $CANLOG > $W/mcankey.log &"
+  [ -z "$CAR" ] || { printf '%q ' "${CARCMD[@]}"; echo "> $W/carsim.out &"; }
+  "${CMD[@]}" --dry
+elif [ -n "$KEYS$CAR" ]; then
+  mkdir -p "$W"; rm -f "$SOCK" "$W/qemu.pid"
+  HELP=()
+  if [ -n "$KEYS" ]; then
+    rm -f "$CANLOG"
+    python3 "$MCANKEY" "$SOCK" serve "$CANLOG" > "$W/mcankey.log" 2>&1 &
+    echo "$!" > "$W/mcankey.pid"; HELP+=($!)
+    echo "keys: responder pid $!, log $W/mcankey.log"
+  fi
+  if [ -n "$CAR" ]; then
+    rm -f "$CARSOCK"
+    export QY8_SCI6="unix:$CARSOCK,server=on,wait=off"
+    "${CARCMD[@]}" > "$W/carsim.out" 2>&1 &
+    echo "$!" > "$W/carsim.pid"; HELP+=($!)
+    echo "car: carsim pid $!, args '$CARARGS', log $W/carsim.log"
+  fi
+  stop_help() { kill "${HELP[@]}" 2>/dev/null || true; }
+  trap 'stop_help; exit 130' INT TERM
+  # the engine returns once the HMI is up; the helpers live as long as QEMU
+  ( while [ ! -s "$W/qemu.pid" ]; do
+      for p in "${HELP[@]}"; do kill -0 $p 2>/dev/null || { kill "${HELP[@]}" 2>/dev/null; exit 0; }; done; sleep 1
+    done
+    QP=$(cat "$W/qemu.pid")
+    alive=1
+    while kill -0 $QP 2>/dev/null && [ -n "$alive" ]; do
+      alive=; for p in "${HELP[@]}"; do kill -0 $p 2>/dev/null && alive=1; done; sleep 2
+    done
+    kill "${HELP[@]}" 2>/dev/null ) >/dev/null 2>&1 &
+  "${CMD[@]}" || { rc=$?; stop_help; exit $rc; }
+else
+  exec "${CMD[@]}"
+fi
