@@ -366,9 +366,13 @@ static int qy8_scif_chr_index(int scif)
  * reported via LOG_UNIMP as qy8.hscif0. There is no evidence for inventing
  * semantics. If needed later, this is the place to investigate.
  *
+ * Receive goes through HPB-DMAC, as on the SCIF ports: RIE stays off and
+ * the driver arms channel 16 on HSRDR (hpb_chan_module[] in clarion_hpbdma.c).
+ * The FIFO is handed to that channel at the trigger level or when the line
+ * goes idle, and the idle timer closes the DMA set so short frames complete.
+ *
  * Deliberate omissions:
- *  - DMA channel: HPB-DMAC serves SCIF4 (the micom link); there is no evidence
- *    that this port enables DMA, and a slave ID must not be invented;
+ *  - transmit DMA: the guest writes SCFTDR itself, so nothing is modeled;
  *  - transmitter interrupt: as in the SCIF model, only the receiver raises
  *    the line, and only with RIE enabled;
  *  - nonzero reset values: all register storage starts at 0. Unmapped
@@ -423,6 +427,7 @@ typedef struct Qy8Hscif {
     qemu_irq irq;
     QEMUTimer *tx;              /* drain transmit FIFO */
     QEMUTimer *idle;            /* line idle -> DR, as in SCIF */
+    DeviceState *dmac;
     uint16_t scsmr, scscr, scfcr, scsptr, scdl, sccks, hssrr;
     uint16_t hsrtrgr, hsttrgr, sclsr;
     uint8_t scbrr;
@@ -486,13 +491,43 @@ static void qy8_hscif_tx_expire(void *opaque)
     }
 }
 
+/* Hand the RX FIFO to the armed DMA channel; bytes it refuses stay queued. */
+static void qy8_hscif_rx_pump(Qy8Hscif *h)
+{
+    unsigned taken = 0;
+
+    if (h->dmac && (qy8_hscif_rdf(h) || h->dr)) {
+        while (taken < h->rx_len &&
+               clarion_hpbdma_feed(h->dmac, QY8_HSCIF_BASE + HSCIF_SCFRDR,
+                                   h->rx[taken])) {
+            taken++;
+        }
+    }
+    if (taken) {
+        memmove(h->rx, h->rx + taken, h->rx_len - taken);
+        h->rx_len -= taken;
+        if (!h->rx_len) {
+            h->dr = false;
+        }
+    }
+    qy8_hscif_update_irq(h);
+}
+
 static void qy8_hscif_idle_expire(void *opaque)
 {
     Qy8Hscif *h = opaque;
 
     if (h->rx_len) {
         h->dr = true;
-        qy8_hscif_update_irq(h);
+        qy8_hscif_rx_pump(h);
+    }
+    if (h->dmac) {
+        clarion_hpbdma_eod(h->dmac, QY8_HSCIF_BASE + HSCIF_SCFRDR);
+    }
+    if (h->rx_len) {
+        /* channel not armed yet: try again */
+        timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                           QY8_SCIF_IDLE_NS);
     }
 }
 
@@ -655,7 +690,7 @@ static void qy8_hscif_receive(void *opaque, const uint8_t *buf, int size)
         h->rx[h->rx_len++] = buf[i];
     }
     h->dr = false;
-    qy8_hscif_update_irq(h);
+    qy8_hscif_rx_pump(h);
     timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        QY8_SCIF_IDLE_NS);
 }
@@ -2555,6 +2590,7 @@ static void qy8_init(MachineState *machine)
     s->hscif0.idle = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy8_hscif_idle_expire,
                                   &s->hscif0);
     s->hscif0.irq = qdev_get_gpio_in(s->gic, QY8_HSCIF_SPI);
+    s->hscif0.dmac = s->dmac;
     memory_region_init_io(&s->hscif0.mr, NULL, &qy8_hscif_ops, &s->hscif0,
                           "qy8.hscif0", QY8_HSCIF_SIZE);
     memory_region_add_subregion_overlap(sysmem, QY8_HSCIF_BASE,
