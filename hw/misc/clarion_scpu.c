@@ -9,6 +9,9 @@
  * riding on top) belong to a separate responder object that attaches
  * through clarion_scpu_set_body_sink().
  *
+ * The QY8 units use the same link for vehicle CAN on HSCIF0, so the serial
+ * port is reached through a sink the machine sets with clarion_scpu_set_tx().
+ *
  * Framing is the one already modelled for the display link
  * (hw/misc/clarion_dispmicom.c), confirmed on this link by a live capture:
  * guest-tx "10 02 23 10 03 30", XOR(23 10 03) = 0x30:
@@ -32,7 +35,6 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/core/qdev-properties.h"
-#include "hw/char/clarion_qy7_uart.h"
 #include "hw/misc/clarion_scpu.h"
 
 #define DLE 0x10
@@ -53,6 +55,8 @@
 /* Pause between two frames and delay for refilling a busy UART FIFO. */
 #define SCPU_GAP_NS   (5 * 1000 * 1000)
 #define SCPU_FILL_NS  (1 * 1000 * 1000)
+/* wait-ack: how long a frame may stay unanswered before the next one goes. */
+#define SCPU_ACK_NS   (200 * 1000 * 1000)
 
 typedef enum {
     RX_IDLE, RX_DLE, RX_BODY, RX_BODY_DLE, RX_BCC,
@@ -61,7 +65,8 @@ typedef enum {
 struct ClarionScpuState {
     DeviceState parent_obj;
 
-    DeviceState *uart;
+    ClarionScpuTxFn tx_fn;
+    void *tx_opaque;
     ClarionScpuBodyFn body_fn;
     void *body_opaque;
     ClarionScpuCanTxFn can_fn;
@@ -71,6 +76,12 @@ struct ClarionScpuState {
     GQueue *frames;
     GByteArray *cur;
     unsigned cur_off;
+
+    bool wait_ack;
+    bool await_ack;
+    int64_t ack_deadline;
+    uint8_t sent_code;
+    bool linked;
 
     ScpuRxState rx_state;
     uint8_t body[SCPU_MAX_DATA];
@@ -86,8 +97,12 @@ struct ClarionScpuState {
 static void scpu_trace_hide(const char *dir, const uint8_t *data, unsigned len,
                             unsigned hide_from, unsigned hide_to)
 {
-    g_autoptr(GString) body = g_string_new(NULL);
+    g_autoptr(GString) body = NULL;
 
+    if (!qemu_loglevel_mask(LOG_GUEST_ERROR)) {
+        return;
+    }
+    body = g_string_new(NULL);
     for (unsigned i = 0; i < len; i++) {
         if (i >= hide_from && i < hide_to) {
             g_string_append_printf(body, "%sxx", i ? " " : "");
@@ -163,14 +178,24 @@ static void scpu_tx_expire(void *opaque)
     int took;
 
     if (!s->cur) {
-        s->cur = g_queue_pop_head(s->frames);
-        s->cur_off = 0;
-        if (!s->cur) {
+        GByteArray *head = g_queue_peek_head(s->frames);
+
+        if (!head) {
             return;
         }
+        if (s->await_ack && head->len > 2) {
+            /* our DLE ACKs still go out; the next frame waits its turn */
+            if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->ack_deadline) {
+                timer_mod(s->tx, s->ack_deadline);
+                return;
+            }
+            s->await_ack = false;
+        }
+        s->cur = g_queue_pop_head(s->frames);
+        s->cur_off = 0;
     }
-    took = clarion_qy7_uart_rx(s->uart, s->cur->data + s->cur_off,
-                               s->cur->len - s->cur_off);
+    took = s->tx_fn ? s->tx_fn(s->tx_opaque, s->cur->data + s->cur_off,
+                               s->cur->len - s->cur_off) : 0;
     if (took > 0) {
         if (!s->cur_off) {
             if (s->cur->len == 2) {
@@ -196,6 +221,14 @@ static void scpu_tx_expire(void *opaque)
         s->cur_off += took;
     }
     if (s->cur_off >= s->cur->len) {
+        if (s->cur->len > 2) {
+            s->sent_code = s->cur->data[2];
+            if (s->wait_ack) {
+                s->await_ack = true;
+                s->ack_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                  SCPU_ACK_NS;
+            }
+        }
         g_byte_array_free(s->cur, TRUE);
         s->cur = NULL;
         s->cur_off = 0;
@@ -244,6 +277,7 @@ static void scpu_controller(ClarionScpuState *s)
 
     switch (b[0]) {
     case MSG_HELLO:
+        s->linked = false;
         clarion_scpu_send(DEVICE(s), scpu_version, sizeof(scpu_version));
         break;
     case MSG_NOTICE_REG:
@@ -307,6 +341,15 @@ void clarion_scpu_rx_byte(DeviceState *dev, uint8_t b)
         } else if (b != DLE) {
             /* DLE ACK / DLE NAK: acknowledgement of one of our frames */
             s->rx_state = RX_IDLE;
+            if (b == ACK && s->sent_code == MSG_VERSION) {
+                s->linked = true;
+            }
+            if (s->await_ack && (b == ACK || b == NAK)) {
+                s->await_ack = false;
+                if (!s->cur && !g_queue_is_empty(s->frames)) {
+                    scpu_arm(s, SCPU_FILL_NS);
+                }
+            }
         }
         break;
     case RX_BODY:
@@ -343,9 +386,24 @@ void clarion_scpu_rx_byte(DeviceState *dev, uint8_t b)
     }
 }
 
-void clarion_scpu_attach_uart(DeviceState *dev, DeviceState *uart)
+void clarion_scpu_set_tx(DeviceState *dev, ClarionScpuTxFn fn, void *opaque)
 {
-    CLARION_SCPU(dev)->uart = uart;
+    ClarionScpuState *s = CLARION_SCPU(dev);
+
+    s->tx_fn = fn;
+    s->tx_opaque = opaque;
+}
+
+bool clarion_scpu_linked(DeviceState *dev)
+{
+    return CLARION_SCPU(dev)->linked;
+}
+
+unsigned clarion_scpu_pending(DeviceState *dev)
+{
+    ClarionScpuState *s = CLARION_SCPU(dev);
+
+    return g_queue_get_length(s->frames) + (s->cur ? 1 : 0);
 }
 
 void clarion_scpu_set_body_sink(DeviceState *dev, ClarionScpuBodyFn fn,
@@ -369,6 +427,9 @@ static void scpu_reset_hold(Object *obj, ResetType type)
         s->cur = NULL;
     }
     s->cur_off = 0;
+    s->await_ack = false;
+    s->sent_code = 0;
+    s->linked = false;
     s->rx_state = RX_IDLE;
     s->body_len = 0;
     s->bcc = 0;
@@ -382,13 +443,18 @@ static void scpu_realize(DeviceState *dev, Error **errp)
     s->tx = timer_new_ns(QEMU_CLOCK_VIRTUAL, scpu_tx_expire, s);
 }
 
+static const Property scpu_properties[] = {
+    DEFINE_PROP_BOOL("wait-ack", ClarionScpuState, wait_ack, false),
+};
+
 static void scpu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = scpu_realize;
-    dc->desc = "Clarion QY7221NL sub-CPU transport";
+    dc->desc = "Clarion sub-CPU transport";
+    device_class_set_props(dc, scpu_properties);
     rc->phases.hold = scpu_reset_hold;
 }
 

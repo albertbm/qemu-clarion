@@ -12,8 +12,25 @@
 #define TYPE_CLARION_SCPU "clarion-scpu"
 OBJECT_DECLARE_SIMPLE_TYPE(ClarionScpuState, CLARION_SCPU)
 
-/* UART the sub-CPU talks through (clarion-qy7-uart); set before realize. */
-void clarion_scpu_attach_uart(DeviceState *scpu, DeviceState *uart);
+/*
+ * Serial port the sub-CPU talks through. The sink takes bytes for the
+ * guest's receiver and returns how many fitted; the rest is offered again.
+ */
+typedef int (*ClarionScpuTxFn)(void *opaque, const uint8_t *buf, int len);
+
+void clarion_scpu_set_tx(DeviceState *scpu, ClarionScpuTxFn fn, void *opaque);
+
+/*
+ * With the "wait-ack" property a frame is held back until the guest has
+ * answered the one before (DLE ACK or NAK), or 200 ms have passed. Off by
+ * default: frames then follow each other after a fixed gap.
+ */
+
+/* True once the guest has acknowledged the version block of its last hello. */
+bool clarion_scpu_linked(DeviceState *scpu);
+
+/* Frames queued or on their way out. */
+unsigned clarion_scpu_pending(DeviceState *scpu);
 
 /*
  * Who answers a de-framed, checksum-verified body from the guest. Called

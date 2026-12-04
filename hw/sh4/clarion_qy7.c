@@ -184,6 +184,11 @@ static void qy7_uart_tx(void *opaque, uint8_t byte)
     clarion_scpu_rx_byte(opaque, byte);
 }
 
+static int qy7_scpu_tx(void *opaque, const uint8_t *buf, int len)
+{
+    return clarion_qy7_uart_rx(opaque, buf, len);
+}
+
 static int qy7_dispmicom_sink(void *opaque, const uint8_t *buf, int len)
 {
     QY7DispSink *sink = opaque;
@@ -1280,7 +1285,7 @@ static void qy7_init(MachineState *machine)
                            clarion_qy7_int2_uart_irq(int2));
         scpu = qdev_new(TYPE_CLARION_SCPU);
         qmachine->scpu = scpu;
-        clarion_scpu_attach_uart(scpu, uart);
+        clarion_scpu_set_tx(scpu, qy7_scpu_tx, uart);
         qdev_realize_and_unref(scpu, NULL, &error_fatal);
         clarion_qy7_uart_set_tx(uart, qy7_uart_tx, scpu);
         if (qmachine->bcm_on) {
