@@ -52,6 +52,7 @@ int qy8r_texture_upload_rgba8(void *ctx, unsigned key, int width, int height,
                               const unsigned char *rgba, size_t byte_count);
 int qy8r_texture_parameter(void *ctx, unsigned key, int pname, int value);
 int qy8r_texture_bind(void *ctx, unsigned key, int unit);
+int qy8r_texture_delete(void *ctx, unsigned key);
 int qy8r_target_copy_texture(void *ctx, void *target, unsigned key);
 int qy8r_bind_target_texture(void *ctx, void *target, int unit);
 int qy8r_texture_set_sampler(void *ctx, void *program, const char *sampler,

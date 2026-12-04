@@ -13,7 +13,7 @@
 #include <string.h>
 
 #define QY8R_SW_MAX_TARGETS 64
-#define QY8R_SW_MAX_TEXTURES 256
+#define QY8R_SW_MAX_TEXTURES 1024
 #define QY8R_SW_MAX_ATTRIBUTES 128
 #define QY8R_SW_MAX_SYMBOLS QY8R_USP_MAX_SYMBOLS
 #define QY8R_SW_MAX_VERTICES 4096
@@ -568,6 +568,24 @@ int qy8r_texture_bind(void *opaque, unsigned key, int unit)
     return 1;
 }
 
+int qy8r_texture_delete(void *opaque, unsigned key)
+{
+    qy8r_sw_context *context = opaque;
+    qy8r_sw_texture_entry *entry = texture_get(context, key, 0);
+
+    if (!entry) {
+        return 1;
+    }
+    free(entry->owned_rgba);
+    memset(entry, 0, sizeof(*entry));
+    for (unsigned unit = 0; unit < 16; unit++) {
+        if (context->bound_textures[unit] == key) {
+            context->bound_textures[unit] = 0;
+        }
+    }
+    return 1;
+}
+
 int qy8r_texture_rgba32f(void *opaque, void *program, const char *sampler,
                          const float *rgba, int unit)
 {
@@ -1097,6 +1115,7 @@ const qy8r_backend_ops qy8r_sw_backend = {
     .texture_upload_rgba8 = qy8r_sw_texture_upload_rgba8,
     .texture_parameter = qy8r_sw_texture_parameter,
     .texture_bind = qy8r_sw_texture_bind,
+    .texture_delete = qy8r_sw_texture_delete,
     .target_copy_texture = qy8r_sw_target_copy_texture,
     .bind_target_texture = qy8r_sw_bind_target_texture,
     .texture_set_sampler = qy8r_sw_texture_set_sampler,

@@ -49,6 +49,7 @@ typedef struct qy8r_backend_ops {
                                 size_t byte_count);
     int (*texture_parameter)(void *context, unsigned key, int pname, int value);
     int (*texture_bind)(void *context, unsigned key, int unit);
+    int (*texture_delete)(void *context, unsigned key);
     int (*target_copy_texture)(void *context, void *target, unsigned key);
     int (*bind_target_texture)(void *context, void *target, int unit);
     int (*texture_set_sampler)(void *context, void *program,

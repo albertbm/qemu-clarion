@@ -29,6 +29,7 @@
 #define qy8r_texture_upload_rgba8 qy8r_sw_texture_upload_rgba8
 #define qy8r_texture_parameter qy8r_sw_texture_parameter
 #define qy8r_texture_bind qy8r_sw_texture_bind
+#define qy8r_texture_delete qy8r_sw_texture_delete
 #define qy8r_target_copy_texture qy8r_sw_target_copy_texture
 #define qy8r_bind_target_texture qy8r_sw_bind_target_texture
 #define qy8r_texture_set_sampler qy8r_sw_texture_set_sampler

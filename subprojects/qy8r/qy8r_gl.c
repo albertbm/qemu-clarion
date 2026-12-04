@@ -19,6 +19,7 @@
 #define qy8r_texture_upload_rgba8 qy8r_gl_texture_upload_rgba8
 #define qy8r_texture_parameter qy8r_gl_texture_parameter
 #define qy8r_texture_bind qy8r_gl_texture_bind
+#define qy8r_texture_delete qy8r_gl_texture_delete
 #define qy8r_target_copy_texture qy8r_gl_target_copy_texture
 #define qy8r_bind_target_texture qy8r_gl_bind_target_texture
 #define qy8r_texture_set_sampler qy8r_gl_texture_set_sampler
@@ -733,6 +734,17 @@ int qy8r_texture_bind(void *p, unsigned key, int unit)
     glBindTexture(GL_TEXTURE_2D, t->tex);
     return glok(c, "bind guest texture");
 }
+int qy8r_texture_delete(void *p, unsigned key)
+{
+    qy8r_context *c = p;
+    qy8r_guest_texture *t = guest_texture(c, key, 0);
+    if (!t) {
+        return 1;
+    }
+    glDeleteTextures(1, &t->tex);
+    memset(t, 0, sizeof(*t));
+    return glok(c, "delete guest texture");
+}
 int qy8r_target_copy_texture(void *p, void *q, unsigned key)
 {
     qy8r_context *c = p;
@@ -971,6 +983,7 @@ const qy8r_backend_ops qy8r_gl_backend = {
     .texture_upload_rgba8 = qy8r_gl_texture_upload_rgba8,
     .texture_parameter = qy8r_gl_texture_parameter,
     .texture_bind = qy8r_gl_texture_bind,
+    .texture_delete = qy8r_gl_texture_delete,
     .target_copy_texture = qy8r_gl_target_copy_texture,
     .bind_target_texture = qy8r_gl_bind_target_texture,
     .texture_set_sampler = qy8r_gl_texture_set_sampler,

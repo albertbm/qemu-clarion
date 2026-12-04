@@ -358,6 +358,19 @@ int qy8r_texture_bind(void *opaque, unsigned key, int unit)
     return context->backend->texture_bind(context->state, key, unit);
 }
 
+int qy8r_texture_delete(void *opaque, unsigned key)
+{
+    qy8r_context *context = opaque;
+
+    if (!context) {
+        return 0;
+    }
+    if (!context->backend->texture_delete) {
+        return unsupported(context);
+    }
+    return context->backend->texture_delete(context->state, key);
+}
+
 int qy8r_target_copy_texture(void *opaque, void *target, unsigned key)
 {
     qy8r_context *context = opaque;

@@ -302,6 +302,7 @@ typedef int (*QTexUpload)(void *, unsigned int, int, int, const unsigned char *,
                           size_t);
 typedef int (*QTexParam)(void *, unsigned int, int, int);
 typedef int (*QTexBind)(void *, unsigned int, int);
+typedef int (*QTexDelete)(void *, unsigned int);
 typedef int (*QTargetCopy)(void *, void *, unsigned int);
 typedef int (*QSetSampler)(void *, void *, const char *, unsigned int, int);
 typedef const char *(*QLastError)(void *);
@@ -323,6 +324,7 @@ static QLastError q_last_error;
 static QTexUpload q_tex_upload;
 static QTexParam q_tex_param;
 static QTexBind q_tex_bind;
+static QTexDelete q_tex_delete;
 static QTargetCopy q_target_copy;
 static QSetSampler q_set_sampler;
 static void json_quote(GString *s, const char *v);
@@ -391,6 +393,7 @@ static void load_cpu_qy8r_symbols(void)
     q_tex_upload = qy8r_texture_upload_rgba8;
     q_tex_param = qy8r_texture_parameter;
     q_tex_bind = qy8r_texture_bind;
+    q_tex_delete = qy8r_texture_delete;
     q_target_copy = qy8r_target_copy_texture;
     q_set_sampler = qy8r_texture_set_sampler;
 }
@@ -443,6 +446,8 @@ static gboolean load_angle_qy8r_symbols(void)
     SYM(q_tex_upload, "qy8r_texture_upload_rgba8");
     SYM(q_tex_param, "qy8r_texture_parameter");
     SYM(q_tex_bind, "qy8r_texture_bind");
+    /* Absent from older render libraries; their table then only grows. */
+    q_tex_delete = (QTexDelete)dlsym(mirror_lib, "qy8r_texture_delete");
     SYM(q_target_copy, "qy8r_target_copy_texture");
     SYM(q_set_sampler, "qy8r_texture_set_sampler");
 #undef SYM
@@ -1763,6 +1768,30 @@ static void handle_state_glbindtexture(Pending *pending_call)
         return;
     }
     bound_textures[active_texture_unit] = (uint32_t)args[1];
+}
+
+/* The host renderer has a fixed texture table, so deletes must reach it. */
+static void handle_state_gldeletetextures(Pending *pending_call)
+{
+    uint64_t *args = pending_call->args;
+    uint32_t count = MIN((uint32_t)args[0], 4096u);
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t id = 0;
+
+        if (!read_u32(args[1] + i * 4, &id) || !id) {
+            continue;
+        }
+        g_hash_table_remove(textures, idkey(id));
+        for (size_t unit = 0; unit < G_N_ELEMENTS(bound_textures); unit++) {
+            if (bound_textures[unit] == id) {
+                bound_textures[unit] = 0;
+            }
+        }
+        if (mirror_ctx && q_tex_delete) {
+            q_tex_delete(mirror_ctx, id);
+        }
+    }
 }
 
 /* Guest state follows submission order so later draws see the same GL state. */
@@ -3549,7 +3578,7 @@ static const Qy8RenderDispatch render_dispatch_table[] = {
       .service_class = 0,
       .dynamic_entry = FALSE },
     { .name = "glDeleteTextures",
-      .entry = NULL,
+      .entry = handle_state_gldeletetextures,
       .returned = NULL,
       .journal = NULL,
       .variant = QY8_RENDER_VARIANT_GLDELETETEXTURES,
