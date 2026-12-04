@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# tap.py SOCK X Y  — press and release at screen pixel X,Y (800x480) via QMP input events
+# tap.py SOCK X Y : press and release at screen pixel X,Y (800x480) via QMP input events
 import json, socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f = s.makefile('rw')
 def cmd(c, **a):

@@ -27,7 +27,7 @@ helper scripts in `sim/` are found next to the launcher first, then at the old w
 - `qy8key.py`, `tap.py`, `qmp.py` send keys, touches and QMP commands to a running emulator.
 - `qy8drive` drives a route. `package-app.sh` builds the macOS app.
 
-## Main commands
+## Examples
 
     qy8boot qy8202na iceland -H                 boot a ZE0 with its default card, window on screen
     qy8boot qy8202na iceland --car --keys -H    add the built-in car and the bezel keys
