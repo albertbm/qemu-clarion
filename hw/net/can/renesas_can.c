@@ -116,12 +116,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(RenesasCANState, RENESAS_CAN)
 #define CAN_TCU_OP_GET      0x1
 #define CAN_TCU_OP_REPLY    0xc
 #define CAN_TCU_OP_NOTICE   0xd
+#define CAN_TCU_FID_HW_VERSION      0x010
+#define CAN_TCU_FID_SW_VERSION      0x011
 #define CAN_TCU_FID_STATUS          0x103   /* GSM service and RSSI */
 #define CAN_TCU_FID_PROVISION       0x104   /* subscribed services */
 #define CAN_TCU_FID_DRIVER_UPLOAD   0x240   /* driver info upload permit */
 #define CAN_TCU_FID_PROBE_UPLOAD    0x244   /* probe upload permit */
+#define CAN_TCU_FID_ID_INFO         0x233
 #define CAN_TCU_FID_PROBE_DELETE    0x245
 #define CAN_TCU_RSSI        20              /* of 31 */
+#define CAN_TCU_STATUS_LEN  11
+#define CAN_TCU_ACK_WAIT_MS 500
 
 #define CAN_CTLR        0x840   /* Control Register, 16 bits              */
 #define CAN_STR         0x842   /* Status Register, 16 bits, read-only    */
@@ -259,7 +264,25 @@ struct RenesasCANState {
     uint8_t tcu_id_segment_marker;
     uint8_t tcu_id_info_offset;
     uint8_t tcu_id_info_sequence;
+    /* tcu-ready records go out one at a time, each after the last ack */
+    GQueue tcu_records;
+    QEMUTimer *tcu_record_timer;
+    bool tcu_record_busy;
+    uint8_t tcu_record_marker;
+    bool tcu_id_wanted;
+    uint16_t hu_record_head;
+    char *tcu_sw_version;
+    char *tcu_hw_version;
+    uint8_t tcu_sw_ver[3];
+    uint8_t tcu_hw_ver[3];
 };
+
+typedef struct CanTcuRecord {
+    const char *trigger;
+    int64_t delay_ms;
+    uint8_t len;
+    uint8_t data[CAN_TCU_SEGMENT_LEN - 1];
+} CanTcuRecord;
 
 static void can_log(RenesasCANState *s, const char *fmt, ...)
     G_GNUC_PRINTF(2, 3);
@@ -685,6 +708,11 @@ static void can_reset_hold(Object *obj, ResetType type)
     s->tcu_id_info_pending = false;
     s->tcu_driver_upload = true;
     s->tcu_probe_upload = true;
+    timer_del(s->tcu_record_timer);
+    g_queue_clear_full(&s->tcu_records, g_free);
+    s->tcu_record_busy = false;
+    s->tcu_id_wanted = false;
+    s->hu_record_head = 0;
 }
 
 /*
@@ -882,38 +910,119 @@ static uint8_t can_tcu_stmin_ms(uint8_t stmin)
     return 0;
 }
 
-/* Queue one single-frame record under the next record number. */
+static void can_tcu_id_record_build(RenesasCANState *s);
+static void can_tcu_id_segment_start(RenesasCANState *s, const char *trigger);
+
+/* Send the next waiting record, or the ID record the head unit asked for. */
+static void can_tcu_record_pump(RenesasCANState *s)
+{
+    CanTcuRecord *rec;
+    uint8_t marker;
+
+    if (s->tcu_record_busy || s->tcu_id_info_pending ||
+        s->tcu_response_stage == 7) {
+        return;
+    }
+    if (s->tcu_id_wanted && s->tcu_response_stage == 8) {
+        s->tcu_id_wanted = false;
+        can_tcu_id_record_build(s);
+        s->tcu_id_segment_marker = (s->tcu_next_sequence & 7) << 4;
+        s->tcu_next_sequence = (s->tcu_next_sequence + 1) & 7;
+        can_tcu_id_segment_start(s, "HU-ID_INFO-read");
+        s->tcu_response_stage = 7;
+        return;
+    }
+    rec = g_queue_pop_head(&s->tcu_records);
+    if (!rec) {
+        return;
+    }
+    marker = (s->tcu_next_sequence & 7) << 4;
+    s->tcu_next_sequence = (s->tcu_next_sequence + 1) & 7;
+    if (rec->len <= 6) {
+        uint8_t frame[8] = { rec->len + 1, marker };
+
+        memcpy(frame + 2, rec->data, rec->len);
+        can_tcu_auto_reply_queue_delay(s, rec->trigger, sizeof(frame), frame,
+                                       rec->delay_ms);
+    } else {
+        uint8_t first[8] = { 0x10, rec->len + 1, marker };
+
+        /* a longer record borrows the ID record's multi-frame sender */
+        s->tcu_id_segment[0] = marker;
+        memcpy(s->tcu_id_segment + 1, rec->data, rec->len);
+        s->tcu_id_segment_len = rec->len + 1;
+        memcpy(first + 3, rec->data, 5);
+        s->tcu_id_info_offset = 6;
+        s->tcu_id_info_sequence = 1;
+        s->tcu_id_info_pending = true;
+        can_tcu_auto_reply_queue_delay(s, rec->trigger, sizeof(first), first,
+                                       rec->delay_ms);
+    }
+    s->tcu_record_busy = true;
+    s->tcu_record_marker = marker;
+    timer_mod(s->tcu_record_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+              rec->delay_ms + CAN_TCU_ACK_WAIT_MS);
+    g_free(rec);
+}
+
+/* The head unit never acknowledged a record; move on to the next one. */
+static void can_tcu_record_timeout(void *opaque)
+{
+    RenesasCANState *s = opaque;
+
+    can_log(s, "event=tcu-record-timeout source=tcu-auto-reply marker=0x%02x",
+            s->tcu_record_marker);
+    s->tcu_record_busy = false;
+    s->tcu_id_info_pending = false;
+    can_tcu_record_pump(s);
+}
+
 static void can_tcu_record_queue(RenesasCANState *s, const char *trigger,
                                  uint16_t fid, uint8_t op,
                                  const uint8_t *payload, uint8_t len,
                                  int64_t delay_ms)
 {
-    uint8_t frame[8] = {
-        len + 3, (s->tcu_next_sequence & 7) << 4,
-        fid >> 3, (fid & 7) << 5 | op,
+    CanTcuRecord *rec = g_new0(CanTcuRecord, 1);
+
+    assert(len + 2 <= sizeof(rec->data));
+    rec->trigger = trigger;
+    rec->delay_ms = delay_ms;
+    rec->len = len + 2;
+    rec->data[0] = fid >> 3;
+    rec->data[1] = (fid & 7) << 5 | op;
+    memcpy(rec->data + 2, payload, len);
+    g_queue_push_tail(&s->tcu_records, rec);
+    can_tcu_record_pump(s);
+}
+
+/*
+ * The 0x103 status payload is 11 bytes on a real TCU. The head unit reads the
+ * state, the GSM service flag (1 is in service) and the RSSI; the second
+ * byte is the action list, which the TCU firmware leaves at 2.
+ */
+static void can_tcu_status_queue(RenesasCANState *s, const char *trigger,
+                                 uint8_t op, int64_t delay_ms)
+{
+    uint8_t status[CAN_TCU_STATUS_LEN] = {
+        s->tcu_state_reply >= 0 ? s->tcu_state_reply : 1, 2, 1, CAN_TCU_RSSI,
     };
 
-    assert(len <= 4);
-    memcpy(frame + 4, payload, len);
-    can_tcu_auto_reply_queue_delay(s, trigger, sizeof(frame), frame,
-                                   delay_ms);
-    s->tcu_next_sequence = (s->tcu_next_sequence + 1) & 7;
+    can_tcu_record_queue(s, trigger, CAN_TCU_FID_STATUS, op, status,
+                         sizeof(status), delay_ms);
 }
 
 /* What a registered TCU with coverage reports without being asked. */
 static void can_tcu_ready_notices(RenesasCANState *s, int64_t delay_ms)
 {
-    const uint8_t status[4] = { 0, 0, 1, CAN_TCU_RSSI };
-    const uint8_t provision[1] = { 0xe0 };
+    /* the head unit reads the top three bits of the first byte */
+    const uint8_t provision[4] = { 0xe0, 0x08, 0x08, 0x00 };
 
-    can_tcu_record_queue(s, "TCU-status-notice", CAN_TCU_FID_STATUS,
-                         CAN_TCU_OP_NOTICE, status, sizeof(status), delay_ms);
+    can_tcu_status_queue(s, "TCU-status-notice", CAN_TCU_OP_NOTICE, delay_ms);
     can_tcu_record_queue(s, "TCU-provision-notice", CAN_TCU_FID_PROVISION,
-                         CAN_TCU_OP_NOTICE, provision, sizeof(provision),
-                         delay_ms + 40);
+                         CAN_TCU_OP_NOTICE, provision, sizeof(provision), 20);
 }
 
-/* Answer the upload-permit settings; payload is a status byte and the value. */
+/* Answer the head unit's reads and settings; replies lead with a status. */
 static void can_tcu_ready_request(RenesasCANState *s, const uint8_t *record,
                                   uint8_t len)
 {
@@ -926,6 +1035,19 @@ static void can_tcu_ready_request(RenesasCANState *s, const uint8_t *record,
         return;
     }
     switch (fid) {
+    case CAN_TCU_FID_HW_VERSION:
+        if (op == CAN_TCU_OP_GET) {
+            can_tcu_record_queue(s, "HU-hardware-version", fid,
+                                 CAN_TCU_OP_REPLY, s->tcu_hw_ver,
+                                 sizeof(s->tcu_hw_ver), 12);
+        }
+        return;
+    case CAN_TCU_FID_ID_INFO:
+        if (op == CAN_TCU_OP_GET) {
+            s->tcu_id_wanted = true;
+            can_tcu_record_pump(s);
+        }
+        return;
     case CAN_TCU_FID_DRIVER_UPLOAD:
         permit = &s->tcu_driver_upload;
         break;
@@ -1048,6 +1170,11 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                 uint8_t function_10[8] = { 0x06, 0x40, 0x02, 0x0c,
                                            0x00, 0x00, 0x00, 0x00 };
 
+                if (s->tcu_sw_version) {
+                    memcpy(function_11 + 4, s->tcu_sw_ver, 3);
+                }
+                memcpy(function_10 + 4, s->tcu_hw_ver, 3);
+
                 can_tcu_auto_reply_queue_delay(s, "HU-ComMid-request",
                                                sizeof(commid), commid, 8);
                 can_tcu_auto_reply_queue_delay(s, "HU-ComMid-empty-record",
@@ -1059,17 +1186,31 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                                                sizeof(function_10),
                                                function_10, 56);
                 s->tcu_response_stage = 4;
+            } else if (length >= 3 && data[2] == 0x02 && data[3] == 0x21 &&
+                       s->tcu_ready && s->tcu_response_stage >= 5) {
+                /* a later read, from the diagnostic screen: only answer it */
+                can_tcu_record_queue(s, "HU-software-version",
+                                     CAN_TCU_FID_SW_VERSION, CAN_TCU_OP_REPLY,
+                                     s->tcu_sw_ver, sizeof(s->tcu_sw_ver), 12);
             } else if (length >= 3 && data[2] == 0x02 && data[3] == 0x21) {
                 uint8_t version[8] = { 0x06, data[1], 0x02, 0x2c,
                                        0x01, 0x00, 0x00, 0x00 };
 
+                if (s->tcu_sw_version) {
+                    memcpy(version + 4, s->tcu_sw_ver, 3);
+                }
                 can_tcu_auto_reply_queue_delay(s, "HU-software-version",
                                                sizeof(version), version, 12);
                 s->tcu_version_marker = data[1];
                 s->tcu_response_stage = 5;
             }
-            if (s->tcu_state_reply >= 0 && length >= 3 &&
+            if (s->tcu_ready && s->tcu_state_reply >= 0 && length >= 3 &&
                 data[2] == 0x20 && data[3] == 0x61) {
+                can_tcu_status_queue(s, "HU-ReadTcuState", CAN_TCU_OP_REPLY,
+                                     200);
+                can_tcu_ready_notices(s, 20);
+            } else if (s->tcu_state_reply >= 0 && length >= 3 &&
+                       data[2] == 0x20 && data[3] == 0x61) {
                 uint8_t state_reply[8] = {
                     0x06, (uint8_t)(s->tcu_next_sequence << 4),
                     0x20, 0x6c, s->tcu_state_reply, 0x00, 0x00, 0x00,
@@ -1079,9 +1220,6 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                                                sizeof(state_reply),
                                                state_reply, 200);
                 s->tcu_next_sequence = (s->tcu_next_sequence + 1) & 0x0f;
-                if (s->tcu_ready) {
-                    can_tcu_ready_notices(s, 240);
-                }
             }
             if (s->tcu_ready && length >= 3) {
                 can_tcu_ready_request(s, data + 2, length - 1);
@@ -1114,10 +1252,17 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                    marker == s->tcu_id_segment_marker) {
             /* the whole ID record is in; report service next */
             s->tcu_response_stage = 8;
+            s->tcu_id_wanted = false;
             if (s->tcu_ready) {
                 can_tcu_ready_notices(s, 20);
             }
         }
+        if (s->tcu_record_busy && !s->tcu_id_info_pending &&
+            marker == s->tcu_record_marker) {
+            s->tcu_record_busy = false;
+            timer_del(s->tcu_record_timer);
+        }
+        can_tcu_record_pump(s);
     } else if (pci == 3 && s->tcu_id_info_pending) {
         uint8_t status = data[0] & 0x0f;
         uint8_t block = dlc >= 2 ? data[1] : 0;
@@ -1145,6 +1290,7 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
             memcpy(cf + 1, s->tcu_id_segment + s->tcu_id_info_offset, n);
             sent++;
             can_tcu_auto_reply_queue_delay_gap(s,
+                s->tcu_record_busy ? "HU-record-flow-control" :
                 sent == 1 ? "HU-ID_INFO-flow-control" :
                 last ? "HU-ID_INFO-final-frame" :
                 "HU-ID_INFO-consecutive-frame",
@@ -1164,6 +1310,9 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
         s->hu_message_length = length;
         s->hu_message_received = MIN(length, 6);
         s->hu_message_marker = data[2];
+        if (!(data[2] & 7)) {
+            s->hu_record_head = data[3] << 8 | data[4];
+        }
         s->hu_next_sequence = 1;
         can_tcu_auto_reply_queue(s, "HU-first-frame", sizeof(fc), fc);
     } else if (pci == 2 && s->hu_message_length > 0 && dlc == 8) {
@@ -1186,6 +1335,14 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                                    "HU-message-complete");
             s->hu_message_length = 0;
             s->hu_message_received = 0;
+            /* the ID_INFO read carries the nav ID and runs over segments */
+            if (s->tcu_ready && !(s->hu_message_marker & CAN_TCU_MARKER_MORE) &&
+                s->hu_record_head == (CAN_TCU_FID_ID_INFO << 5 |
+                                      CAN_TCU_OP_GET)) {
+                s->hu_record_head = 0;
+                s->tcu_id_wanted = true;
+                can_tcu_record_pump(s);
+            }
         }
     }
 }
@@ -1300,6 +1457,11 @@ static void can_finalize(Object *obj)
     g_free(s->tcu_id);
     g_free(s->tcu_sim_id);
     g_free(s->tcu_vin);
+    timer_del(s->tcu_record_timer);
+    timer_free(s->tcu_record_timer);
+    g_queue_clear_full(&s->tcu_records, g_free);
+    g_free(s->tcu_sw_version);
+    g_free(s->tcu_hw_version);
 }
 
 static char *can_rx_get(Object *obj, Error **errp)
@@ -1451,6 +1613,62 @@ static void can_tcu_field_set(char **field, const char *name, size_t max,
     *field = len ? g_strdup(value) : NULL;
 }
 
+/* "upper.middle.lower", each 0..255, as the head unit logs a TCU version */
+static void can_tcu_version_set(char **text, uint8_t ver[3], const char *name,
+                                const char *value, Error **errp)
+{
+    unsigned a, b, c;
+    char tail;
+
+    if (!*value) {
+        g_clear_pointer(text, g_free);
+        memset(ver, 0, 3);
+        return;
+    }
+    if (sscanf(value, "%u.%u.%u%c", &a, &b, &c, &tail) != 3 ||
+        a > 255 || b > 255 || c > 255) {
+        error_setg(errp, "renesas-can: %s expects three numbers 0..255"
+                   " joined by dots", name);
+        return;
+    }
+    g_free(*text);
+    *text = g_strdup(value);
+    ver[0] = a;
+    ver[1] = b;
+    ver[2] = c;
+}
+
+static char *can_tcu_sw_version_get(Object *obj, Error **errp)
+{
+    return g_strdup(RENESAS_CAN(obj)->tcu_sw_version ?: "");
+}
+
+static void can_tcu_sw_version_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    RenesasCANState *s = RENESAS_CAN(obj);
+
+    can_tcu_version_set(&s->tcu_sw_version, s->tcu_sw_ver, "tcu-sw-version",
+                        value, errp);
+    if (!s->tcu_sw_version) {
+        s->tcu_sw_ver[0] = 1;       /* the version upstream reports */
+    }
+}
+
+static char *can_tcu_hw_version_get(Object *obj, Error **errp)
+{
+    return g_strdup(RENESAS_CAN(obj)->tcu_hw_version ?: "");
+}
+
+static void can_tcu_hw_version_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    RenesasCANState *s = RENESAS_CAN(obj);
+
+    can_tcu_version_set(&s->tcu_hw_version, s->tcu_hw_ver, "tcu-hw-version",
+                        value, errp);
+}
+
 static char *can_tcu_id_get(Object *obj, Error **errp)
 {
     return g_strdup(RENESAS_CAN(obj)->tcu_id ?: "");
@@ -1522,6 +1740,10 @@ static void can_init(Object *obj)
     s->tcu_state_reply = -1;
     s->tcu_auto_reply_next_order = 0;
     g_queue_init(&s->tcu_auto_replies);
+    s->tcu_record_timer =
+        timer_new_ms(QEMU_CLOCK_VIRTUAL, can_tcu_record_timeout, s);
+    g_queue_init(&s->tcu_records);
+    s->tcu_sw_ver[0] = 1;
     object_property_add_str(obj, "rx", can_rx_get, can_rx_set);
     object_property_add_str(obj, "rx-seq", NULL, can_rx_seq_set);
     object_property_add_bool(obj, "tcu-auto-reply", can_tcu_auto_reply_get,
@@ -1535,6 +1757,10 @@ static void can_init(Object *obj)
     object_property_add_str(obj, "sim-id", can_tcu_sim_id_get,
                             can_tcu_sim_id_set);
     object_property_add_str(obj, "vin", can_tcu_vin_get, can_tcu_vin_set);
+    object_property_add_str(obj, "tcu-sw-version", can_tcu_sw_version_get,
+                            can_tcu_sw_version_set);
+    object_property_add_str(obj, "tcu-hw-version", can_tcu_hw_version_get,
+                            can_tcu_hw_version_set);
     object_property_add_str(obj, "can-log", NULL, can_log_set);
     object_property_add_str(obj, "can-replay", NULL, can_replay_set);
     memory_region_init_io(&s->iomem, obj, &can_ops, s, "renesas-can",

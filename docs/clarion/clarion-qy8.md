@@ -66,6 +66,8 @@ the same command line is merged with the first.
 | `tcu-id` | unset | TCU ID in the CAN `ID_INFO` reply, up to 20 characters; the Unit ID screen shows 12 |
 | `sim-id` | unset | SIM ID (ICCID) in the `ID_INFO` reply, up to 20 characters |
 | `vin` | unset | VIN in the `ID_INFO` reply, up to 17 characters |
+| `tcu-sw-version` | unset | TCU software version as `a.b.c`, each 0..255; unset reports `1.0.0` |
+| `tcu-hw-version` | unset | TCU hardware version as `a.b.c`; unset reports `0.0.0` |
 | `shcore` | `on` | `on` models synthetic CPUCOM startup and initialization-end; `init` keeps only initialization-end; `off` disables SH modeling |
 | `gps-lat` | `50.4501` | fix latitude in decimal degrees; writable at runtime with `qom-set` |
 | `gps-lon` | `30.5234` | fix longitude in decimal degrees; writable at runtime with `qom-set` |
@@ -345,19 +347,30 @@ After the head unit acknowledges the ID record, and again after each
 
 | Bytes after the marker | Function | Meaning |
 |---|---|---|
-| `20 6d 00 00 01 14` | `0x103` status | GSM in service, RSSI 20 of 31 |
-| `20 8d e0` | `0x104` provision | all three service bits set |
+| `20 6d <state> 02 01 14` + 7 zero bytes | `0x103` status | TCU state, action list, GSM in service, RSSI 20 of 31 |
+| `20 8d e0 08 08 00` | `0x104` provision | all three service bits set |
 
-It also answers the two upload-permit settings and the probe delete request,
-which otherwise get only the `e0` acknowledgement and fail on the head unit
-with "unknown error". Both permits start as on and follow what the head unit
-sets:
+The status payload is 11 bytes, the length a TCU sends, so it travels as a
+first frame and one consecutive frame. `ReadTcuState` gets the same 11 bytes
+as `20 6c`. `<state>` is `tcu-state-reply`.
+
+It also answers the requests below. Without it they get only the `e0`
+acknowledgement: the permit settings fail on the head unit with "unknown
+error" and the version read times out after 1.5 s. Both permits start as on
+and follow what the head unit sets:
 
 | Head unit sends | Function | Reply |
 |---|---|---|
+| `02 01` | `0x010` hardware version, read | `02 0c <a> <b> <c>` |
+| `02 21` | `0x011` software version, read | `02 2c <a> <b> <c>` |
+| `46 61` + nav ID and map version | `0x233` `ID_INFO`, read | the `46 6c` record again |
 | `48 00 <v>` / `48 01` | `0x240` driver info upload permit, set / read | `48 0c 00 <v>` |
 | `48 80 <v>` / `48 81` | `0x244` probe upload permit, set / read | `48 8c 00 <v>` |
 | `48 a0` | `0x245` probe info delete | `48 ac 00` |
+
+These records leave one at a time, each after the head unit has acknowledged
+the one before. `tcu-sw-version` and `tcu-hw-version` fill the version
+replies; the head unit logs the three bytes as upper, middle and lower.
 
 QY7 does not use this responder. Its IDs come from the USB modem's
 `AT+XNAD_DCM_PARAMS_*` replies, which are fixed placeholders.

@@ -1754,8 +1754,10 @@ static const Qy8BoardProperties qy8_board_properties[] = {
     { "g218", false },
 };
 
-/* ID_INFO fields of the CAN TCU responder; index into tcu_ident[] */
-static const char *const qy8_tcu_ident_props[] = { "tcu-id", "sim-id", "vin" };
+/* string settings of the CAN TCU responder; index into tcu_ident[] */
+static const char *const qy8_tcu_ident_props[] = {
+    "tcu-id", "sim-id", "vin", "tcu-sw-version", "tcu-hw-version",
+};
 
 struct Qy8MachineState {
     MachineState parent;
@@ -1832,7 +1834,7 @@ struct Qy8MachineState {
     char *can_replay_path;
     bool tcu_auto_reply;
     int tcu_state_reply;
-    char *tcu_ident[3];
+    char *tcu_ident[5];
     bool tcu_ready;
 
     MemoryRegion flash;          /* only when flash is provided as ROM */
@@ -3283,6 +3285,28 @@ static void qy8_vin_set(Object *obj, const char *value, Error **errp)
     qy8_tcu_ident_set(obj, 2, value, errp);
 }
 
+static char *qy8_tcu_sw_version_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 3, errp);
+}
+
+static void qy8_tcu_sw_version_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    qy8_tcu_ident_set(obj, 3, value, errp);
+}
+
+static char *qy8_tcu_hw_version_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 4, errp);
+}
+
+static void qy8_tcu_hw_version_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    qy8_tcu_ident_set(obj, 4, value, errp);
+}
+
 static bool qy8_micom_get(Object *obj, Error **errp)
 {
     return QY8_MACHINE(obj)->micom_on;
@@ -3471,6 +3495,14 @@ static void qy8_machine_instance_init(Object *obj)
     object_property_add_str(obj, "vin", qy8_vin_get, qy8_vin_set);
     object_property_set_description(obj, "vin",
         "VIN in the CAN ID_INFO reply, up to 17 characters");
+    object_property_add_str(obj, "tcu-sw-version", qy8_tcu_sw_version_get,
+                            qy8_tcu_sw_version_set);
+    object_property_set_description(obj, "tcu-sw-version",
+        "TCU software version in the CAN replies, as three numbers a.b.c");
+    object_property_add_str(obj, "tcu-hw-version", qy8_tcu_hw_version_get,
+                            qy8_tcu_hw_version_set);
+    object_property_set_description(obj, "tcu-hw-version",
+        "TCU hardware version in the CAN replies, as three numbers a.b.c");
     object_property_add_str(obj, "can-replay", NULL, qy8_can_replay_set);
     object_property_set_description(obj, "can-replay",
         "replay period_ms ID#DATA lines from this file");
