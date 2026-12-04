@@ -745,6 +745,8 @@ config CLARION_QY8
     select CLARION_HPBDMA
     select CLARION_LBDMA
     select CLARION_MICOM
+    select CLARION_SCPU
+    select CLARION_QY8_CAR
     select CLARION_DISPMICOM
     select CLARION_UBLOX
     select CLARION_USBPHY

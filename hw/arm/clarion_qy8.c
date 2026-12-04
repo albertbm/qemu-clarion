@@ -51,6 +51,8 @@
 #include "hw/misc/clarion_dispmicom.h"
 #include "hw/misc/clarion_ublox.h"
 #include "hw/misc/clarion_motion_sensors.h"
+#include "hw/misc/clarion_scpu.h"
+#include "hw/misc/clarion_qy8_car.h"
 #include "hw/dma/clarion_hpbdma.h"
 #include "hw/dma/clarion_lbdma.h"
 #include "hw/sd/sd.h"
@@ -429,6 +431,7 @@ typedef struct Qy8Hscif {
     QEMUTimer *tx;              /* drain transmit FIFO */
     QEMUTimer *idle;            /* line idle -> DR, as in SCIF */
     DeviceState *dmac;
+    DeviceState *scpu;          /* built-in sub CPU, when no chardev is given */
     uint16_t scsmr, scscr, scfcr, scsptr, scdl, sccks, hssrr;
     uint16_t hsrtrgr, hsttrgr, sclsr;
     uint8_t scbrr;
@@ -616,7 +619,11 @@ static void qy8_hscif_write(void *opaque, hwaddr addr, uint64_t val,
          * Output is synchronous, as in the SCIF model; only the occupancy
          * counter remains in the FIFO and determines TEND/TDFE.
          */
-        qemu_chr_fe_write_all(&h->chr, &ch, 1);
+        if (h->scpu) {
+            clarion_scpu_rx_byte(h->scpu, ch);
+        } else {
+            qemu_chr_fe_write_all(&h->chr, &ch, 1);
+        }
         break;
     case HSCIF_SCFCR:
         h->scfcr = val;
@@ -694,6 +701,16 @@ static void qy8_hscif_receive(void *opaque, const uint8_t *buf, int size)
     qy8_hscif_rx_pump(h);
     timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        QY8_SCIF_IDLE_NS);
+}
+
+/* Bytes from the built-in sub CPU; what does not fit is offered again. */
+static int qy8_hscif_scpu_tx(void *opaque, const uint8_t *buf, int len)
+{
+    len = MIN(len, qy8_hscif_can_receive(opaque));
+    if (len > 0) {
+        qy8_hscif_receive(opaque, buf, len);
+    }
+    return len;
 }
 
 /*
@@ -1849,6 +1866,8 @@ struct Qy8MachineState {
     bool i2c_empty_on;          /* opt-in: I2C0..I2C2 with empty buses */
     char *board;                /* property value: "auto", "g214" or "g218" */
     const Qy8BoardProperties *board_properties; /* resolved in qy8_init() */
+    bool car_on;                /* built-in vehicle sub CPU on HSCIF0 */
+    DeviceState *car;
     bool reverse;               /* RV input, machine property */
     bool ignition;              /* IGN input, machine property */
     bool gpio_port10;           /* GPIO.dll input, BCTL DIPSW bit 10 */
@@ -2071,6 +2090,35 @@ static void qy8_ignition_set(Object *obj, bool value, Error **errp)
 
     s->ignition = value;
     qy8_bctl_set_inputs(s);
+}
+
+static bool qy8_car_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->car_on;
+}
+
+static void qy8_car_set(Object *obj, bool value, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "car can only be set at startup");
+        return;
+    }
+    QY8_MACHINE(obj)->car_on = value;
+}
+
+/* The car model moved one of the inputs the head unit reads off the board. */
+static void qy8_car_inputs(void *opaque, bool ignition, bool reverse,
+                           unsigned speed_kmh)
+{
+    Qy8MachineState *s = opaque;
+
+    s->ignition = ignition;
+    s->reverse = reverse;
+    qy8_bctl_set_inputs(s);
+    s->speed_kmh = speed_kmh;
+    if (s->motion_sensors) {
+        clarion_motion_sensors_set_speed(s->motion_sensors, speed_kmh);
+    }
 }
 
 static bool qy8_gpio_port10_get(Object *obj, Error **errp)
@@ -2601,6 +2649,22 @@ static void qy8_init(MachineState *machine)
         qemu_chr_fe_set_handlers(&s->hscif0.chr, qy8_hscif_can_receive,
                                  qy8_hscif_receive, NULL, NULL,
                                  &s->hscif0, NULL, true);
+        if (s->car_on) {
+            warn_report("clarion-qy8: car=on ignored, HSCIF0 has a chardev");
+        }
+    }
+    /* the car model always exists for its properties; it idles unattached */
+    qdev_realize(s->car, NULL, &error_fatal);
+    if (s->car_on && !serial_hd(QY8_NUM_SCIF)) {
+        /* The sub CPU and the car behind it take the place of the chardev. */
+        DeviceState *scpu = qdev_new(TYPE_CLARION_SCPU);
+
+        qdev_prop_set_bit(scpu, "wait-ack", true);
+        clarion_scpu_set_tx(scpu, qy8_hscif_scpu_tx, &s->hscif0);
+        object_property_add_child(OBJECT(s), "car-scpu", OBJECT(scpu));
+        qdev_realize_and_unref(scpu, NULL, &error_fatal);
+        s->hscif0.scpu = scpu;
+        clarion_qy8_car_attach(s->car, scpu, qy8_car_inputs, s);
     }
 
     /* --- TMU --- */
@@ -3353,9 +3417,16 @@ static void qy8_g2d_log_set(Object *obj, const char *value, Error **errp)
     s->g2d_log = g_strdup(value);
 }
 
+/* car-<name> on the machine is <name> on the car model */
+static const char *const qy8_car_props[] = {
+    "soc", "range", "ready", "gear", "speed", "power", "odo", "plugged",
+    "charging", "mode",
+};
+
 static void qy8_machine_instance_init(Object *obj)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
+    unsigned i;
 
     s->render = g_strdup("cpu");
     s->render_lib = g_strdup("");
@@ -3450,6 +3521,20 @@ static void qy8_machine_instance_init(Object *obj)
                              qy8_ignition_set);
     object_property_set_description(obj, "ignition",
         "ignition input (IGN), on by default with the built-in TCU");
+
+    object_property_add_bool(obj, "car", qy8_car_get, qy8_car_set);
+    object_property_set_description(obj, "car",
+        "built-in vehicle sub CPU on HSCIF0 (V-CAN: charge, range, gear, "
+        "speed, power), off by default; a chardev on HSCIF0 takes its place");
+    s->car = qdev_new(TYPE_CLARION_QY8_CAR);
+    object_property_add_child(obj, "car-model", OBJECT(s->car));
+    object_unref(OBJECT(s->car));
+    for (i = 0; i < ARRAY_SIZE(qy8_car_props); i++) {
+        g_autofree char *name = g_strdup_printf("car-%s", qy8_car_props[i]);
+
+        object_property_add_alias(obj, name, OBJECT(s->car),
+                                  qy8_car_props[i]);
+    }
 
     object_property_add_bool(obj, "gpio-port10", qy8_gpio_port10_get,
                              qy8_gpio_port10_set);
