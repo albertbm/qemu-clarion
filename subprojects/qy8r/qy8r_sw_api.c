@@ -863,7 +863,7 @@ int qy8r_draw_arrays(void *opaque, int mode, int first, int count)
 
     if (!context || !context->target || !context->program || first < 0 ||
         count < 1 || count > QY8R_SW_MAX_VERTICES ||
-        (mode != 4 && mode != 5 && mode != 6)) {
+        mode < 1 || mode > 6) {
         set_error(context, "unsupported draw mode or arguments");
         return 0;
     }
@@ -888,7 +888,27 @@ int qy8r_draw_arrays(void *opaque, int mode, int first, int count)
     fragment.context = context;
     fragment.program = program;
     fragment.varying_count = varying_count;
-    if (mode == 4) {
+    if (mode <= 3) {
+        /* GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP */
+        unsigned stride = mode == 1 ? 2 : 1;
+
+        for (i = 0; i + 1 < (unsigned)count; i += stride) {
+            qy8r_sw_vertex line[2] = { vertices[i], vertices[i + 1] };
+            if (!qy8r_sw_raster_line(&surface, line, varying_count,
+                                     run_fragment, &fragment,
+                                     &context->blend)) {
+                return 0;
+            }
+        }
+        if (mode == 2 && count > 2) {
+            qy8r_sw_vertex line[2] = { vertices[count - 1], vertices[0] };
+            if (!qy8r_sw_raster_line(&surface, line, varying_count,
+                                     run_fragment, &fragment,
+                                     &context->blend)) {
+                return 0;
+            }
+        }
+    } else if (mode == 4) {
         for (i = 0; i + 2 < (unsigned)count; i += 3) {
             qy8r_sw_vertex tri[3] = { vertices[i], vertices[i + 1],
                                       vertices[i + 2] };

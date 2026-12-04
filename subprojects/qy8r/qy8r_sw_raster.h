@@ -47,6 +47,11 @@ int qy8r_sw_raster_triangle(qy8r_sw_surface *surface,
                             size_t varying_count,
                             qy8r_sw_fragment_fn fragment, void *opaque,
                             const qy8r_sw_blend *blend);
+int qy8r_sw_raster_line(qy8r_sw_surface *surface,
+                        const qy8r_sw_vertex vertices[2],
+                        size_t varying_count,
+                        qy8r_sw_fragment_fn fragment, void *opaque,
+                        const qy8r_sw_blend *blend);
 int qy8r_sw_sample_texture(const qy8r_sw_texture *texture, float u,
                            float v, float rgba[4]);
 

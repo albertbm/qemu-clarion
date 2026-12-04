@@ -344,15 +344,20 @@ static char *loc_key(uint32_t program, int loc)
 {
     return g_strdup_printf("%08x:%d", program, loc);
 }
+/* Set while one draw is mirrored: a failure then drops that draw only. */
+static gboolean in_draw;
+
 static gboolean mirror_fail(const char *what)
 {
-    mirror_stopped = TRUE;
+    if (!in_draw) {
+        mirror_stopped = TRUE;
+    }
     const char *detail =
         mirror_ctx && q_last_error ? q_last_error(mirror_ctx) : NULL;
     GString *s = g_string_new(NULL);
     g_string_append_printf(
-        s, "{\"seq\":\"%" PRIu64 "\",\"kind\":\"mirror_error\",\"what\":",
-        next_seq++);
+        s, "{\"seq\":\"%" PRIu64 "\",\"kind\":\"%s\",\"what\":", next_seq++,
+        in_draw ? "mirror_draw_skip" : "mirror_error");
     json_quote(s, what);
     g_string_append(s, ",\"detail\":");
     if (detail) {
@@ -888,7 +893,7 @@ static gboolean prepare_draw_capture(DrawCapture *draw)
 }
 
 static gboolean read_vertex_values(const VertexAttr *attribute, uint32_t first,
-                                   uint32_t count, float values[16])
+                                   uint32_t count, float *values)
 {
     int stride = attribute->stride ? attribute->stride : attribute->size * 4;
 
@@ -906,6 +911,9 @@ static gboolean read_vertex_values(const VertexAttr *attribute, uint32_t first,
     }
     return TRUE;
 }
+
+/* The software renderer takes at most this many vertices in one draw. */
+#define MAX_DRAW_VERTICES 4096
 
 /* Attribute locations belong to one program and affect its active draw. */
 static gboolean apply_draw_attributes(const DrawCapture *draw)
@@ -925,10 +933,11 @@ static gboolean apply_draw_attributes(const DrawCapture *draw)
                 ? &attrs[location]
                 : NULL;
         if (!attribute || !attribute->enabled || attribute->type != 0x1406 ||
-            !attribute->size || attribute->size > 4 || draw->count > 4) {
+            !attribute->size || attribute->size > 4 || !draw->count ||
+            draw->count > MAX_DRAW_VERTICES) {
             return mirror_fail("unsupported active vertex attribute");
         }
-        float values[16] = { 0 };
+        g_autofree float *values = g_new0(float, draw->count * attribute->size);
         if (!read_vertex_values(attribute, draw->first, draw->count, values)) {
             return FALSE;
         }
@@ -974,8 +983,7 @@ static gboolean execute_draw_capture(DrawCapture *draw)
 {
     if (!q_blend(mirror_ctx, blend_enabled, blend_func[0], blend_func[1],
                  blend_func[2], blend_func[3], blend_color) ||
-        !q_draw(mirror_ctx, (int)draw->mode, (int)draw->first,
-                (int)draw->count) ||
+        !q_draw(mirror_ctx, (int)draw->mode, 0, (int)draw->count) ||
         !q_read_rect(mirror_ctx, mirror_target, draw->after, draw->bytes)) {
         return mirror_fail("draw/read target");
     }
@@ -1095,6 +1103,11 @@ static gboolean capture_draw(uint64_t call_id, uint32_t mode, uint32_t first,
                          .first = first,
                          .count = count,
                          .started_us = started_us };
+    /* A renderer that cannot start stays a hard stop. */
+    if (!mirror_ctx && !load_qy8r()) {
+        return FALSE;
+    }
+    in_draw = TRUE;
     gboolean ok = prepare_draw_capture(&draw);
     if (ok) {
         ok = apply_draw_attributes(&draw);
@@ -1115,6 +1128,7 @@ static gboolean capture_draw(uint64_t call_id, uint32_t mode, uint32_t first,
         emit(event);
         g_string_free(event, TRUE);
     }
+    in_draw = FALSE;
     g_free(draw.mask_path);
     g_free(draw.mask);
     g_free(draw.after);

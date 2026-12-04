@@ -126,6 +126,37 @@ static uint8_t quantize(float value)
     return (uint8_t)(value * 255.0f + 0.5f);
 }
 
+/* Run the fragment shader for one pixel and blend it into the surface. */
+static int shade_pixel(qy8r_sw_surface *surface, int x, int y,
+                       const float *varying, size_t varying_count,
+                       qy8r_sw_fragment_fn fragment, void *opaque,
+                       const qy8r_sw_blend *blend)
+{
+    float src[4], dst[4];
+    uint8_t *dst8 = surface->rgba + ((size_t)y * surface->width + x) * 4;
+    int drawn = fragment(opaque, varying, varying_count, src);
+
+    if (drawn <= 0) {
+        return !drawn;
+    }
+    for (int c = 0; c < 4; c++) {
+        dst[c] = dst8[c] / 255.0f;
+    }
+    for (int c = 0; c < 4; c++) {
+        float value = src[c];
+
+        if (blend->enabled) {
+            int sf = c < 3 ? blend->src_rgb : blend->src_alpha;
+            int df = c < 3 ? blend->dst_rgb : blend->dst_alpha;
+
+            value = src[c] * blend_factor(sf, src, dst, blend->color, c) +
+                    dst[c] * blend_factor(df, src, dst, blend->color, c);
+        }
+        dst8[c] = quantize(value);
+    }
+    return 1;
+}
+
 int qy8r_sw_raster_triangle(qy8r_sw_surface *surface,
                             const qy8r_sw_vertex vertices[3],
                             size_t varying_count, qy8r_sw_fragment_fn fragment,
@@ -173,10 +204,6 @@ int qy8r_sw_raster_triangle(qy8r_sw_surface *surface,
                        area;
             float w2 = 1.0f - w0 - w1;
             float varying[QY8R_SW_MAX_VARYINGS];
-            float src[4];
-            size_t offset;
-            uint8_t *dst8;
-            float dst[4];
 
             if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
                 continue;
@@ -186,32 +213,68 @@ int qy8r_sw_raster_triangle(qy8r_sw_surface *surface,
                              w1 * vertices[1].varying[i] +
                              w2 * vertices[2].varying[i];
             }
-            int drawn = fragment(opaque, varying, varying_count, src);
-
-            if (drawn < 0) {
+            if (!shade_pixel(surface, x, y, varying, varying_count, fragment,
+                             opaque, blend)) {
                 return 0;
             }
-            if (!drawn) {
-                continue;
-            }
-            offset = ((size_t)y * surface->width + x) * 4;
-            dst8 = surface->rgba + offset;
-            for (int c = 0; c < 4; c++) {
-                dst[c] = dst8[c] / 255.0f;
-            }
-            for (int c = 0; c < 4; c++) {
-                float value = src[c];
+        }
+    }
+    return 1;
+}
 
-                if (blend->enabled) {
-                    int sf = c < 3 ? blend->src_rgb : blend->src_alpha;
-                    int df = c < 3 ? blend->dst_rgb : blend->dst_alpha;
+/* One pixel wide: one pixel per step along the longer axis, end excluded. */
+int qy8r_sw_raster_line(qy8r_sw_surface *surface,
+                        const qy8r_sw_vertex vertices[2], size_t varying_count,
+                        qy8r_sw_fragment_fn fragment, void *opaque,
+                        const qy8r_sw_blend *blend)
+{
+    float dx, dy, start, length;
+    int x_major, from, to, step;
 
-                    value =
-                        src[c] * blend_factor(sf, src, dst, blend->color, c) +
-                        dst[c] * blend_factor(df, src, dst, blend->color, c);
-                }
-                dst8[c] = quantize(value);
-            }
+    if (!surface || !surface->rgba || surface->width < 1 ||
+        surface->height < 1 || !vertices || !fragment || !blend ||
+        varying_count > QY8R_SW_MAX_VARYINGS) {
+        return 0;
+    }
+    dx = vertices[1].x - vertices[0].x;
+    dy = vertices[1].y - vertices[0].y;
+    if (!isfinite(dx) || !isfinite(dy)) {
+        return 1;
+    }
+    x_major = fabsf(dx) >= fabsf(dy);
+    start = x_major ? vertices[0].x : vertices[0].y;
+    length = x_major ? dx : dy;
+    if (length == 0.0f || fabsf(start) > 1.0e6f || fabsf(length) > 1.0e6f) {
+        return 1;
+    }
+    step = length > 0.0f ? 1 : -1;
+    /* Pixel centres in [start, end) when stepping up, (end, start] down. */
+    if (step > 0) {
+        from = (int)ceilf(start - 0.5f);
+        to = (int)ceilf(start + length - 0.5f);
+    } else {
+        from = (int)floorf(start - 0.5f);
+        to = (int)floorf(start + length - 0.5f);
+    }
+    for (int major = from; major != to; major += step) {
+        float t = (major + 0.5f - start) / length;
+        float minor_at = x_major ? vertices[0].y + t * dy
+                                 : vertices[0].x + t * dx;
+        int minor = (int)floorf(minor_at);
+        int x = x_major ? major : minor;
+        int y = x_major ? minor : major;
+        float varying[QY8R_SW_MAX_VARYINGS];
+
+        if (x < 0 || y < 0 || x >= surface->width || y >= surface->height) {
+            continue;
+        }
+        for (size_t i = 0; i < varying_count; i++) {
+            varying[i] = vertices[0].varying[i] +
+                         t * (vertices[1].varying[i] - vertices[0].varying[i]);
+        }
+        if (!shade_pixel(surface, x, y, varying, varying_count, fragment,
+                         opaque, blend)) {
+            return 0;
         }
     }
     return 1;

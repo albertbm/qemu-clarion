@@ -833,8 +833,7 @@ int qy8r_draw_arrays(void *p, int mode, int first, int count)
 {
     qy8r_context *c = p;
     if (!c || first < 0 || count < 1 ||
-        (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
-         mode != GL_TRIANGLE_FAN)) {
+        mode < GL_LINES || mode > GL_TRIANGLE_FAN) {
         if (c) {
             snprintf(c->error, sizeof c->error,
                      "unsupported draw mode/arguments");
