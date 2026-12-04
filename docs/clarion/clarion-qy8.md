@@ -79,6 +79,17 @@ the same command line is merged with the first.
 | `tcu-netdev` | unset on direct QEMU runs; `tcu` in `qemu-clarion` | QEMU network backend for the built-in modem and PPP adapter |
 | `ignition` | `on` | IGN input; `on` makes the guest see IGN ON, `off` IGN OFF; independent of `tcu` |
 | `gpio-port10` | `on` | synthetic GPIO port 10 input while the built-in TCU is enabled |
+| `car` | `off` | built-in vehicle sub CPU on HSCIF0 (see "Vehicle sub CPU"); startup only |
+| `car-soc` | `65` | state of charge in %, 0..100 |
+| `car-range` | `120` | estimated range in km |
+| `car-ready` | `on` | car switched on (READY); IGN follows it |
+| `car-gear` | `P` | `P`, `R`, `N`, `D` or `B`; `R` also sets `reverse` |
+| `car-speed` | `0` | speed in km/h, 0..250; in drive mode the speed the car accelerates to |
+| `car-power` | `0` | motor power in kW for static mode, -30..100; negative is regeneration |
+| `car-odo` | `45000` | odometer in km |
+| `car-plugged` | `off` | charge cable connected; kept, but no frame carries it yet |
+| `car-charging` | `off` | charging; keeps IGN on while `car-ready=off` |
+| `car-mode` | `static` | `static`, `drive` or `charge` |
 
 ### TCU modem model
 
@@ -283,11 +294,73 @@ heartbeat `f0 23 0a 01 …` receives `f0 23 0a 02 00 00 00 00`. The default is
 on with `tcu=on`; `tcu=off` disables the responder. `tcu-state-reply` controls
 the synthetic response to `ReadTcuState`.
 
+### Vehicle sub CPU
+
+The Leaf's vehicle CAN (charge, range, gear, speed, power, odometer) does
+not pass through the SoC's CAN controller. `CAN.dll` takes it from a sub CPU
+on HSCIF0, which the guest opens as `SCI6:`. The link uses the QY7 sub-CPU
+framing (`hw/misc/clarion_scpu.c`): `10 02 | body | 10 03 | BCC`, each frame
+answered with `10 06`.
+
+`car=on` puts that sub CPU and a small car model (`hw/misc/clarion_qy8_car.c`)
+on HSCIF0. The model answers the hello (`23`) with a version block,
+acknowledges the registrations (`41`..) and transmit requests (`51`..), and
+then sends every registered ID it knows at its period on the virtual clock:
+100 ms, or 500 ms for `0x5b3`, `0x5a9`, `0x5e3` and `0x5f9`. A frame waits
+for the guest's `10 06` to the one before, 200 ms at most.
+
+The `car-*` properties can be changed with `qom-set` while the guest runs;
+the next frame carries the new value. Both firmware families are served
+without a switch, because a unit only gets the IDs it registered: G214 reads
+the range from `0x2de` (0.1 km), G218 from `0x5a9` (km).
+
+| ID | Carries |
+|---|---|
+| `0x50d` | state of charge |
+| `0x5bc`, `0x5b3` | battery GIDs, derived from the charge (281 at 100 %) |
+| `0x5a9`, `0x2de` | estimated range |
+| `0x260` | motor power: raw 2000 is 0 kW, 20 steps per kW up to 100 kW, 2000 steps for 30 kW of regeneration |
+| `0x510` | energy counters, Climate Control (0 kW) and Other (0.3 kW) gauges |
+| `0x280`, `0x355` | speed, km as the distance unit |
+| `0x5c5` | odometer |
+| `0x421`, `0x60d`, `0x50a` | gear, READY, ignition |
+| `0x54a`, `0x54b`, `0x5e3`, `0x625`, `0x481`, `0x5f9` | zeros |
+
+`car-mode`:
+
+- `static`: the values stay as set.
+- `drive`: with `car-ready=on` and gear `D`, `B` or `R` the car pulls away
+  from standstill to `car-speed` (1.5 m/s² up, 1 m/s² down). The odometer
+  rises, charge and range fall in the ratio they had when last set, and the
+  motor power follows the road load. Selecting it sets `car-ready=on`.
+- `charge`: the charge rises by 0.02 % per second and the range with it.
+  Selecting it sets `car-plugged` and `car-charging`.
+
+Three board inputs follow the car while `car=on`: `ignition` is
+`car-ready` or `car-charging`, `reverse` is gear `R`, and `speed-kmh` is the
+car's speed in drive mode and 0 otherwise. They are written when the car's
+value changes, so a direct `qom-set` of one of them holds until then. Not
+wired: `yaw-rate`, the GPS position and speed, the parking brake and the
+lights. A car that drives therefore counts distance but does not move on
+the map; the route player still does that.
+
+A chardev on HSCIF0 (the seventh `-serial`) takes the place of the built-in
+model, so an external responder keeps working; `car=on` is then ignored
+with a warning.
+
+```sh
+qemu-clarion --read-only NOR CARD -M clarion-qy8,car=on,car-soc=65,car-range=120
+# then, over QMP
+{"execute": "qom-set", "arguments": {"path": "/machine", "property": "car-range", "value": 40}}
+```
+
 ## 3. Serial ports and SD cards
 
 **`-serial` order.** The first one is SCIF3 (the console), then SCIF0,
 SCIF1, SCIF2, SCIF4, SCIF5, HSCIF0. With `micom=on` and `dispmicom=on`,
-SCIF4 and SCIF1 are taken by the built-in models.
+SCIF4 and SCIF1 are taken by the built-in models. HSCIF0 is the vehicle
+sub-CPU link; with `car=on` and no seventh `-serial` the built-in car model
+answers there.
 
 **SD cards.** Both slots always exist; without an image a slot is empty.
 
