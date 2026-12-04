@@ -77,7 +77,7 @@ the same command line is merged with the first.
 | `tcu` | `on` | Attach the Sierra USB CDC ACM modem model to the EHCI bus |
 | `tcu-chardev` | `tcu` | Chardev ID used for modem data when `tcu=on` |
 | `tcu-netdev` | unset on direct QEMU runs; `tcu` in `qemu-clarion` | QEMU network backend for the built-in modem and PPP adapter |
-| `ignition` | `on` | synthetic IGN input while the built-in TCU is enabled |
+| `ignition` | `on` | IGN input; `on` makes the guest see IGN ON, `off` IGN OFF; independent of `tcu` |
 | `gpio-port10` | `on` | synthetic GPIO port 10 input while the built-in TCU is enabled |
 
 ### TCU modem model
@@ -88,7 +88,7 @@ IN and bulk IN/OUT endpoints; both route data through the configured QEMU
 chardev when one is configured. It is enabled by default, matching the TCU's
 presence on the vehicle bus. Without a matching chardev ID or `tcu-netdev`,
 the USB device still enumerates, but AT commands receive no response. Use
-`tcu=off` to disable the device and synthetic TCU, IGN, and GPIO inputs. The built-in AT
+`tcu=off` to disable the device and the synthetic TCU and GPIO inputs. The built-in AT
 modem and PPP adapter are enabled only when `tcu-netdev` names a QEMU network
 backend and no chardev is connected. For an isolated QEMU user network:
 

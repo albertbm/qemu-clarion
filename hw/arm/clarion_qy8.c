@@ -260,8 +260,9 @@ static int qy8_scif_chr_index(int scif)
  * Vehicle inputs in the same word, from GPIO.dll's register reader (QY8202NA
  * @0xEF6F31E0, QY8652NB @0xEF6C3204):
  * IOCTL_GPIO_ACCESS_* -> ldrh [base] >> bit.
- * GPIO.dll polls them and signals EVT_GPIO_* on a change. All active low.
- * ST_PWR is IGN (bit 7) and ST_BOOT is NAVI_ON (bit 10) in the same table.
+ * GPIO.dll polls them and signals EVT_GPIO_* on a change. PKB, ILL and RV are
+ * active low. ST_PWR is IGN (bit 7), active high, and ST_BOOT is NAVI_ON
+ * (bit 10) in the same table.
  */
 #define BCTL_ST_PKB         0x0020      /* bit 5: 0 = parking brake on */
 #define BCTL_ST_ILL         0x0200      /* bit 9: ILL_MR, 0 = lights on */
@@ -2050,7 +2051,7 @@ static void qy8_bctl_set_inputs(Qy8MachineState *s)
     uint16_t *st = &s->bctl.reg[BCTL_STATUS >> 1];
 
     *st = (*st & ~(BCTL_ST_PKB | BCTL_ST_RV | BCTL_ST_PWR)) | BCTL_ST_ILL;
-    if (!s->ignition) {
+    if (s->ignition) {
         *st |= BCTL_ST_PWR;
     }
     if (!s->reverse) {
@@ -2063,7 +2064,7 @@ static bool qy8_ignition_get(Object *obj, Error **errp)
     return QY8_MACHINE(obj)->ignition;
 }
 
-/* GPIO.dll polls the active-low BCTL IGN bit. */
+/* BCTL bit 7 high is IGN ON: both QY8 firmwares log IGN ON with it set. */
 static void qy8_ignition_set(Object *obj, bool value, Error **errp)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
@@ -2113,7 +2114,6 @@ static void qy8_tcu_set(Object *obj, bool value, Error **errp)
     s->tcu_on = value;
     s->tcu_auto_reply = value;
     s->tcu_state_reply = value ? 1 : -1;
-    s->ignition = value;
     s->gpio_port10 = value;
 }
 
