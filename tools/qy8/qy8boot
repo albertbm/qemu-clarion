@@ -21,13 +21,17 @@
 # (sim/mcankey.py serve) in the background, log in <workdir>/mcankey.log.
 # It stops when QEMU exits. Send a key with: python3 .../mcankey.py <qmp sock> map
 #
-# --car runs the vehicle sub CPU (sim/carsim.py) on serial SCI6, so the
-# Energy Information screen has range, SOC and gear instead of ****. It sets QY8_SCI6 to the
-# per-unit socket /tmp/carsim-<unit>.sock, starts carsim in the background (log <workdir>/carsim.log,
-# pid <workdir>/carsim.pid) and stops it with QEMU, on Ctrl-C and on engine failure.
-# carsim args: --car uses QY8_CARSIM_ARGS if set, else "--soc 65 --range 120 --ready --gear P".
-# --car="ARGS" replaces that whole string, e.g. --car="--soc 30 --range 50 --ready --gear D".
-# --unit, --sci6, --qmp and --log are added for you. --car and --keys work together.
+# --car turns on the machine's built-in vehicle sub CPU (-M car=on), so the Energy Information
+# screen has range, SOC and gear instead of ****. No helper process.
+# --car="--soc 30 --range 50 --gear D --ready" (or QY8_CARSIM_ARGS) sets the start values:
+# --soc car-soc, --range car-range, --gear car-gear, --ready car-ready=on, --mode car-mode,
+# --power car-power, --speed car-speed. Other flags are refused. Change them live with qom-set.
+# If QY8_SCI6 is set (your own serial peer), --car does not add car=on.
+# --carsim[=ARGS] keeps the external simulator (sim/carsim.py) on serial SCI6: it sets QY8_SCI6
+# to /tmp/carsim-<unit>.sock, starts carsim in the background (log <workdir>/carsim.log,
+# pid <workdir>/carsim.pid) and stops it with QEMU. Args: ARGS, else QY8_CARSIM_ARGS, else
+# "--soc 65 --range 120 --ready --gear P"; --unit, --sci6, --qmp and --log are added for you.
+# --car or --carsim works with --keys.
 #
 # Defaults: -g -w /Volumes/ABM/work/<unit>[-<variant>] -s /tmp/<unit>.qmp -t 3600,
 # plus the unit's card and NAND. Extra flags pass through to qy8boot.sh and override
@@ -115,12 +119,12 @@ PY
 [ $# -eq 0 ] && { list_units; echo; echo "cards:"; list_cards; exit 0; }
 case $1 in
   --list) list_units; echo; echo "cards:"; list_cards; exit 0 ;;
-  -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
 esac
 
 # --dry may come anywhere, even before the card
 ARGS=(); DRY=
-for a in "$@"; do case $a in --dry) DRY=1 ;; --real-ids) REALIDS=1 ;; --keys) KEYS=1 ;; --car) CAR=1 ;; --car=*) CAR=1; CARARGS=${a#--car=} ;; *) ARGS+=("$a") ;; esac; done
+for a in "$@"; do case $a in --dry) DRY=1 ;; --real-ids) REALIDS=1 ;; --keys) KEYS=1 ;; --car) CAR=1 ;; --car=*) CAR=1; BARGS=${a#--car=} ;; --carsim) CARSIMON=1 ;; --carsim=*) CARSIMON=1; CARARGS=${a#--carsim=} ;; *) ARGS+=("$a") ;; esac; done
 set -- "${ARGS[@]}"
 [ $# -gt 0 ] || { echo "--dry needs a unit or card" >&2; exit 1; }
 
@@ -204,6 +208,28 @@ CARSIM=${QY8_CARSIM:-$(simtool carsim.py /Volumes/ABM/work/carsim)}
 CARSOCK=/tmp/carsim-$UNIT.sock
 CARARGS=${CARARGS-${QY8_CARSIM_ARGS:---soc 65 --range 120 --ready --gear P}}
 CARCMD=(python3 "$CARSIM" --unit "$UNIT" --sci6 "$CARSOCK" --qmp "$SOCK" --log "$W/carsim.log" $CARARGS)
+if [ -n "$CAR" ]; then
+  if [ -n "$QY8_SCI6" ]; then
+    echo "QY8_SCI6 is set: --car does not add car=on" >&2
+  else
+    set -f; set -- ${BARGS-${QY8_CARSIM_ARGS:-}}; set +f
+    CP=
+    while [ $# -gt 0 ]; do
+      f=$1; shift; v=
+      case $f in --*=*) v=${f#*=}; f=${f%%=*}; HASV=1 ;; *) HASV= ;; esac
+      case $f in
+        --ready) CP="$CP,car-ready=on"; continue ;;
+        --soc) P=car-soc ;; --range) P=car-range ;; --gear) P=car-gear ;; --mode) P=car-mode ;;
+        --power) P=car-power ;; --speed) P=car-speed ;;
+        *) echo "--car: unknown flag '$f' (known: --soc --range --gear --ready --mode --power --speed; --carsim keeps the external simulator)" >&2; exit 1 ;;
+      esac
+      if [ -z "$HASV" ]; then [ $# -gt 0 ] || { echo "--car: $f needs a value" >&2; exit 1; }; v=$1; shift; fi
+      CP="$CP,$P=$v"
+    done
+    case ",$MPS," in *,car=*) ;; *) MPS="${MPS:+$MPS,}car=on" ;; esac
+    MPS="$MPS$CP"
+  fi
+fi
 if [ -n "$KEYS" ]; then
   case ",$MPS," in *,can-log=*) CANLOG=$(sed -n 's/.*\(^\|,\)can-log=\([^,]*\).*/\2/p' <<< "$MPS") ;; *) MPS="${MPS:+$MPS,}can-log=$CANLOG" ;; esac
 fi
@@ -213,12 +239,12 @@ CMD=("$ENGINE" "$CARD" -g -w "$W" -s "$SOCK" -t 3600 -n "$NAND")
 CMD+=("${OUT[@]}")
 
 if [ -n "$DRY" ]; then
-  [ -z "$CAR" ] || echo "QY8_SCI6=unix:$CARSOCK,server=on,wait=off (exported for the engine)"
+  [ -z "$CARSIMON" ] || echo "QY8_SCI6=unix:$CARSOCK,server=on,wait=off (exported for the engine)"
   printf '%q ' "${CMD[@]}"; echo
   [ -z "$KEYS" ] || echo "python3 $MCANKEY $SOCK serve $CANLOG > $W/mcankey.log &"
-  [ -z "$CAR" ] || { printf '%q ' "${CARCMD[@]}"; echo "> $W/carsim.out &"; }
+  [ -z "$CARSIMON" ] || { printf '%q ' "${CARCMD[@]}"; echo "> $W/carsim.out &"; }
   "${CMD[@]}" --dry
-elif [ -n "$KEYS$CAR" ]; then
+elif [ -n "$KEYS$CARSIMON" ]; then
   mkdir -p "$W"; rm -f "$SOCK" "$W/qemu.pid"
   HELP=()
   if [ -n "$KEYS" ]; then
@@ -227,7 +253,7 @@ elif [ -n "$KEYS$CAR" ]; then
     echo "$!" > "$W/mcankey.pid"; HELP+=($!)
     echo "keys: responder pid $!, log $W/mcankey.log"
   fi
-  if [ -n "$CAR" ]; then
+  if [ -n "$CARSIMON" ]; then
     rm -f "$CARSOCK"
     export QY8_SCI6="unix:$CARSOCK,server=on,wait=off"
     "${CARCMD[@]}" > "$W/carsim.out" 2>&1 &
