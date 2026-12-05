@@ -39,6 +39,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qapi/error.h"
+#include "qemu/cutils.h"
 #include "qemu/timer.h"
 #include "hw/misc/clarion_micom.h"
 #include "hw/core/qdev-properties.h"
@@ -93,6 +95,7 @@ struct ClarionMicomState {
     unsigned handshake_count;
     bool generic_reply;
     uint8_t generic_reply_subcode;
+    bool dsp_init;
 };
 
 /* --- frame construction ------------------------------------------------ */
@@ -250,6 +253,35 @@ static const uint8_t cenet_antitheft_release[] = {
     0x40, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00
 };
 
+/*
+ * GPIO pins behind the micom, from CGpioCtl in the QY8 EdaDrv.dll. The HU
+ * sends 5d <op> <pin> [<level>] from module 0x0d to 0xaa: op 0x10 reads
+ * (@0xef790870), 0x11 writes (@0xef790958). RX handler @0xef790758 wants
+ * DATA[0] = 0x80, DATA[1] = 0xaa (module table @0xef79b450), DATA[6] = 0x31
+ * and <op> <pin> <level>; without it every access waits 2000 ms
+ * (@0xef790720).
+ */
+static const uint8_t cmd_gpio[] = { 0x60, 0x0d, 0xaa, 0, 0, 0, 0x5d };
+#define MICOM_GPIO_READ     0x10
+/*
+ * Pin 22 is EVT_GPIO_DSP_INIT (table @0xef7840d0). tomato polls it and
+ * holds the tuner DSP download and every band change while it reads 0.
+ */
+#define MICOM_PIN_DSP_INIT  22
+
+static void micom_gpio_reply(ClarionMicomState *s, const uint8_t *arg,
+                             unsigned len)
+{
+    uint8_t rsp[] = { 0x80, 0xaa, 0x0d, 0, 0, 0, 0x31, arg[0], arg[1], 0 };
+
+    if (arg[0] == MICOM_GPIO_READ) {
+        rsp[9] = arg[1] == MICOM_PIN_DSP_INIT && s->dsp_init;
+    } else if (len > 2) {
+        rsp[9] = arg[2];                    /* writes read back */
+    }
+    micom_queue(s, rsp, sizeof(rsp));
+}
+
 static void micom_frame(ClarionMicomState *s)
 {
     const uint8_t *data = s->body + 1;
@@ -307,6 +339,10 @@ static void micom_frame(ClarionMicomState *s)
                !memcmp(data, cmd_60_3f, sizeof(cmd_60_3f))) {
         action = "reply-10-3f";
         micom_queue(s, rsp_10_3f, sizeof(rsp_10_3f));
+    } else if (s->generic_reply && len >= sizeof(cmd_gpio) + 2 &&
+               !memcmp(data, cmd_gpio, sizeof(cmd_gpio))) {
+        action = "gpio";
+        micom_gpio_reply(s, data + sizeof(cmd_gpio), len - sizeof(cmd_gpio));
     } else if (s->generic_reply) {
         /* QY8 fallback; QY7 disables synthetic replies by default. */
         const uint8_t recv[2] = { cmd, s->generic_reply_subcode };
@@ -403,6 +439,39 @@ void clarion_micom_set_sink(DeviceState *dev, ClarionMicomSink fn, void *opaque)
 
 /* --- QOM --------------------------------------------------------------- */
 
+/* qom-set inject "80 aa 0d ..." queues one frame with that DATA to the HU. */
+static void clarion_micom_inject(Object *obj, const char *value, Error **errp)
+{
+    ClarionMicomState *s = CLARION_MICOM(obj);
+    uint8_t data[MICOM_MAX_DATA];
+    unsigned len = 0;
+    const char *p = value;
+
+    while (*p) {
+        const char *end;
+        unsigned long v;
+
+        if (qemu_strtoul(p, &end, 16, &v) || v > 0xff || len == sizeof(data)) {
+            error_setg(errp, "inject takes up to %u hex bytes",
+                       MICOM_MAX_DATA);
+            return;
+        }
+        data[len++] = v;
+        p = end;
+        while (*p == ' ') {
+            p++;
+        }
+    }
+    if (len && s->frames) {
+        micom_queue(s, data, len);
+    }
+}
+
+static void clarion_micom_init(Object *obj)
+{
+    object_property_add_str(obj, "inject", NULL, clarion_micom_inject);
+}
+
 static void clarion_micom_reset_hold(Object *obj, ResetType type)
 {
     ClarionMicomState *s = CLARION_MICOM(obj);
@@ -440,6 +509,7 @@ static const Property clarion_micom_props[] = {
                      cenet_audio_off, false),
     DEFINE_PROP_BOOL("cenet-antitheft-release", ClarionMicomState,
                      cenet_antitheft_release, false),
+    DEFINE_PROP_BOOL("dsp-init", ClarionMicomState, dsp_init, true),
 };
 
 static void clarion_micom_class_init(ObjectClass *klass, const void *data)
@@ -458,6 +528,7 @@ static const TypeInfo clarion_micom_types[] = {
         .name = TYPE_CLARION_MICOM,
         .parent = TYPE_DEVICE,
         .instance_size = sizeof(ClarionMicomState),
+        .instance_init = clarion_micom_init,
         .class_init = clarion_micom_class_init,
     },
 };
