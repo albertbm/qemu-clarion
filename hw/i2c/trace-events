@@ -69,3 +69,8 @@ clarion_tma616_write(int bl, int mode, uint8_t off, uint8_t len) "write bl=%d mo
 clarion_tma616_bl_cmd(uint8_t cmd) "bootloader command 0x%02x"
 clarion_tma616_command(uint8_t cmd, int mode) "command 0x%02x in mode %d"
 clarion_tma616_report(int event, uint16_t x, uint16_t y) "touch event %d at %u,%u"
+
+# clarion_i2c_stub.c
+clarion_i2c_stub_event(uint8_t addr, int event) "addr 0x%02x event %d"
+clarion_i2c_stub_send(uint8_t addr, uint8_t data) "addr 0x%02x send 0x%02x"
+clarion_i2c_stub_recv(uint8_t addr, uint8_t data) "addr 0x%02x recv 0x%02x"
