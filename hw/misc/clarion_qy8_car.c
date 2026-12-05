@@ -232,6 +232,10 @@ static const CarFrame car_frames[] = {
     { 0x260, 100, 8, car_260 }, { 0x2de, 100, 8, car_2de },
     { 0x625, 100, 8, NULL },    { 0x481, 100, 8, NULL },
     { 0x5f9, 500, 8, NULL },
+    /* Receive monitors fault a group that never gets a frame. */
+    { 0x286, 100, 8, NULL },    { 0x5ea, 100, 8, NULL },
+    { 0x5c2, 100, 8, NULL },    { 0x5ed, 100, 8, NULL },
+    { 0x5f1, 100, 8, NULL },    { 0x57a, 100, 8, NULL },
 };
 
 QEMU_BUILD_BUG_ON(ARRAY_SIZE(car_frames) > 32);

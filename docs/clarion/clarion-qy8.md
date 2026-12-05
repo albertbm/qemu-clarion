@@ -325,6 +325,7 @@ the range from `0x2de` (0.1 km), G218 from `0x5a9` (km).
 | `0x5c5` | odometer |
 | `0x421`, `0x60d`, `0x50a` | gear, READY, ignition |
 | `0x54a`, `0x54b`, `0x5e3`, `0x625`, `0x481`, `0x5f9` | zeros |
+| `0x286` (VDC), `0x5ea` (ADAS), `0x5c2`, `0x5ed`, `0x5f1` (AVM), `0x57a` (sonar) | zeros, so the CAN receive monitor sees every group |
 
 `car-mode`:
 
