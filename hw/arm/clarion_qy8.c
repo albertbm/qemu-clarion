@@ -56,6 +56,7 @@
 #include "hw/sd/sd.h"
 #include "hw/net/renesas_can.h"
 #include "hw/i2c/clarion_rcar_i2c.h"
+#include "hw/i2c/clarion_i2c_stub.h"
 #include "hw/sd/renesas_sdhi.h"
 #include "hw/misc/unimp.h"
 #include "hw/char/clarion_scif.h"
@@ -1810,6 +1811,7 @@ struct Qy8MachineState {
     bool i2c4_recorder_on;      /* opt-in I2C4 transaction recorder */
     bool tma460_on;             /* opt-in bounded TMA460 model */
     bool tma460_synthetic_profile_on; /* opt-in synthetic profile */
+    bool audio_stub_on;         /* tuner, DSP and video chips ACK on I2C1:..I2C3: */
     bool i2c_empty_on;          /* opt-in: I2C0..I2C2 with empty buses */
     char *board;                /* property value: "auto", "g214" or "g218" */
     const Qy8BoardProperties *board_properties; /* resolved in qy8_init() */
@@ -2002,6 +2004,18 @@ static void qy8_resolve_board(Qy8MachineState *s, MachineState *machine)
                 s->board_properties->name,
                 strcmp(s->board, "auto") ? "set explicitly" : "auto",
                 s->board_properties->tma616 ? "TMA616" : "TMA460");
+}
+
+/* Chips the audio drivers poll; without an ACK they retry for minutes. */
+static void qy8_audio_stubs(I2CBus *bus, int ctl)
+{
+    static const uint8_t addrs[3][2] = {
+        { 0x1c, 0x44 }, { 0x60, 0x61 }, { 0x10, 0 },
+    };
+
+    for (int i = 0; i < 2 && addrs[ctl][i]; i++) {
+        i2c_slave_create_simple(bus, TYPE_CLARION_I2C_STUB, addrs[ctl][i]);
+    }
 }
 
 static bool qy8_has_tma616(Qy8MachineState *s)
@@ -2417,6 +2431,9 @@ static void qy8_init(MachineState *machine)
             sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, ctl[i].base);
             sysbus_connect_irq(SYS_BUS_DEVICE(d), 0,
                                qdev_get_gpio_in(s->gic, ctl[i].spi));
+            if (s->audio_stub_on) {
+                qy8_audio_stubs(I2C_BUS(qdev_get_child_bus(d, "i2c")), i);
+            }
         }
     }
 
@@ -3244,6 +3261,16 @@ static void qy8_i2c4_recorder_set(Object *obj, bool value, Error **errp)
     QY8_MACHINE(obj)->i2c4_recorder_on = value;
 }
 
+static bool qy8_audio_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->audio_stub_on;
+}
+
+static void qy8_audio_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->audio_stub_on = value;
+}
+
 static bool qy8_i2c_empty_get(Object *obj, Error **errp)
 {
     return QY8_MACHINE(obj)->i2c_empty_on;
@@ -3497,6 +3524,13 @@ static void qy8_machine_instance_init(Object *obj)
                              qy8_i2c4_recorder_set);
     object_property_set_description(obj, "i2c4-recorder",
         "opt-in transaction recorder on I2C4 address 0x24");
+
+    s->audio_stub_on = true;
+    object_property_add_bool(obj, "audio-stub", qy8_audio_stub_get,
+                             qy8_audio_stub_set);
+    object_property_set_description(obj, "audio-stub",
+        "ACK-only stubs for the tuner, DSP, video decoder and USB chips "
+        "(on by default; only used with i2c-empty=on)");
 
     s->i2c_empty_on = false;
     object_property_add_bool(obj, "i2c-empty", qy8_i2c_empty_get,
