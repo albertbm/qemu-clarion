@@ -2496,6 +2496,8 @@ static void qy8_init(MachineState *machine)
      */
     if (s->micom_on) {
         s->micom = qdev_new(TYPE_CLARION_MICOM);
+        /* stable path /machine/board-micom for qom-set inject */
+        object_property_add_child(OBJECT(s), "board-micom", OBJECT(s->micom));
         qdev_realize_and_unref(s->micom, NULL, &error_fatal);
     }
 

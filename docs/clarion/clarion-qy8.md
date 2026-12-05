@@ -355,6 +355,12 @@ Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 body with `frame="35 01 00"`. A zoom knob and the remaining bezel keys have
 no established codes yet.
 
+The board micom answers the GPIO reads and writes EdaDrv sends it. Pin 22
+(`EVT_GPIO_DSP_INIT`) reads 1, so the tuner code loads its DSP and band
+changes are immediate; `-global clarion-micom.dsp-init=off` makes it read 0.
+`qom-set` on `/machine/board-micom` with `inject="80 aa 0d 00 00 00 32 16"`
+queues a frame with that DATA to the head unit.
+
 ## 5. Diagnostics
 
 **Environment variables** (the main ones):
@@ -490,6 +496,7 @@ visible.
 | Renderer GL call log and frame dumps | `QY8_RENDER_LOG=PATH` and `QY8_RENDER_DUMP_DIR=DIR` |
 | Guest accesses and model events logged with `LOG_GUEST_ERROR` | `-d guest_errors` |
 | Display-micom protocol stream | `-trace 'clarion_dispmicom_*'` |
+| Bytes to and from the audio I2C stubs | `-trace 'clarion_i2c_stub_*'` |
 
 Examples:
 
