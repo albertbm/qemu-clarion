@@ -11,6 +11,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/clarion_i2c_stub.h"
 #include "qemu/module.h"
+#include "trace.h"
 
 struct ClarionI2CStub {
     I2CSlave parent_obj;
@@ -29,6 +30,7 @@ static int clarion_i2c_stub_event(I2CSlave *slave, enum i2c_event event)
     if (event == I2C_START_SEND) {
         s->have_ptr = false;
     }
+    trace_clarion_i2c_stub_event(slave->address, event);
     return 0;
 }
 
@@ -36,6 +38,7 @@ static int clarion_i2c_stub_send(I2CSlave *slave, uint8_t data)
 {
     ClarionI2CStub *s = CLARION_I2C_STUB(slave);
 
+    trace_clarion_i2c_stub_send(slave->address, data);
     if (!s->have_ptr) {
         s->ptr = data;
         s->have_ptr = true;
@@ -53,6 +56,7 @@ static uint8_t clarion_i2c_stub_recv(I2CSlave *slave)
     uint8_t v = s->written[s->ptr] ? s->regs[s->ptr] : s->default_byte;
 
     s->ptr++;
+    trace_clarion_i2c_stub_recv(slave->address, v);
     return v;
 }
 
