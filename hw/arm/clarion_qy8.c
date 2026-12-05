@@ -248,6 +248,8 @@ static int qy8_scif_chr_index(int scif)
 
 #define BCTL_STATUS         0x00
 #define BCTL_DIPSW          0x02
+#define BCTL_OUTPUT         0x04
+#define BCTL_ANT_PWR        0x0004
 
 /* Status bits polled by the bootloader in loop @0x1148 (see below). */
 #define BCTL_ST_PWR         0x0080
@@ -888,6 +890,7 @@ typedef struct Qy8Bctl {
     MemoryRegion mr;
     uint16_t reg[QY8_BCTL_SIZE / 2];
     SDBus *sd[QY8_NUM_SDHI];    /* SDHI buses provide card-detect state */
+    DeviceState *motion;        /* ADC channel 4 follows the antenna power bit */
 } Qy8Bctl;
 
 /*
@@ -940,6 +943,10 @@ static void qy8_bctl_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     b->reg[addr >> 1] = val;
+    /* GPI1: IOCTL 0x800a20e4 (GPS antenna power) is bit 2 of the word at +0x04 */
+    if (addr == BCTL_OUTPUT && b->motion) {
+        clarion_motion_sensors_set_ant_power(b->motion, val & BCTL_ANT_PWR);
+    }
 }
 
 static const MemoryRegionOps qy8_bctl_ops = {
@@ -1747,11 +1754,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(Qy8MachineState, QY8_MACHINE)
 typedef struct Qy8BoardProperties {
     const char *name;           /* board= value, build prefix in lower case */
     bool tma616;
+    uint32_t gyro_offset;       /* ADC register of the gyro channel */
+    uint32_t gyro_zero;
+    uint32_t adc4_ant_off;      /* ADC channel 4 (+0x40), antenna power off */
+    uint32_t adc4_ant_on;       /* same, antenna power on */
 } Qy8BoardProperties;
 
 static const Qy8BoardProperties qy8_board_properties[] = {
-    { "g214", true },
-    { "g218", false },
+    { "g214", true, 0x040, 0x4000, 0x4000, 0x4000 },
+    /* G218 antenna check: (off - on) / 10 must be 0x54..0x3ba, here 410 */
+    { "g218", false, 0x030, 0x5000, 0x9000, 0x8000 },
 };
 
 struct Qy8MachineState {
@@ -2361,8 +2373,14 @@ static void qy8_init(MachineState *machine)
     qdev_prop_set_bit(s->motion_sensors, "level-irq", true);
     qdev_prop_set_bit(s->motion_sensors, "a7-alias", false);
     qdev_prop_set_uint32(s->motion_sensors, "pulses-per-km", 5096);
-    qdev_prop_set_uint32(s->motion_sensors, "gyro-offset", 0x040);
-    qdev_prop_set_uint32(s->motion_sensors, "gyro-zero", 0x4000);
+    qdev_prop_set_uint32(s->motion_sensors, "gyro-offset",
+                         s->board_properties->gyro_offset);
+    qdev_prop_set_uint32(s->motion_sensors, "gyro-zero",
+                         s->board_properties->gyro_zero);
+    qdev_prop_set_uint32(s->motion_sensors, "adc4-ant-off",
+                         s->board_properties->adc4_ant_off);
+    qdev_prop_set_uint32(s->motion_sensors, "adc4-ant-on",
+                         s->board_properties->adc4_ant_on);
     qdev_prop_set_uint32(s->motion_sensors, "speed-kmh", s->speed_kmh);
     object_property_add_child(OBJECT(s), "motion-sensors",
                               OBJECT(s->motion_sensors));
@@ -2609,6 +2627,7 @@ static void qy8_init(MachineState *machine)
     qy8_bctl_set_inputs(s);
     s->bctl.reg[BCTL_DIPSW >> 1] = (s->dipsw & 7) |
         (s->gpio_port10 ? BCTL_DIPSW_AUDIO_M : 0);
+    s->bctl.motion = s->motion_sensors;
     memory_region_init_io(&s->bctl.mr, NULL, &qy8_bctl_ops, &s->bctl,
                           "qy8.bctl", QY8_BCTL_SIZE);
     /* Overrides the sram1 window because the board uses the same CS. */

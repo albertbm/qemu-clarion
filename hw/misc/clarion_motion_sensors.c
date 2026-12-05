@@ -58,6 +58,9 @@ struct ClarionMotionSensorsState {
     uint32_t gyro_raw;
     uint32_t gyro_offset;
     uint32_t gyro_zero;
+    uint32_t adc4_ant_off;
+    uint32_t adc4_ant_on;
+    bool ant_power;
     uint64_t period_remainder;
     uint64_t phase_remainder;
     int64_t pulse_deadline_ns;
@@ -236,6 +239,11 @@ double clarion_motion_sensors_get_odometer_m(DeviceState *dev)
     return CLARION_MOTION_SENSORS(dev)->odometer_m;
 }
 
+void clarion_motion_sensors_set_ant_power(DeviceState *dev, bool on)
+{
+    CLARION_MOTION_SENSORS(dev)->ant_power = on;
+}
+
 static uint64_t motion_gyro_read(void *opaque, hwaddr addr, unsigned size)
 {
     ClarionMotionSensorsState *s = opaque;
@@ -248,8 +256,10 @@ static uint64_t motion_gyro_read(void *opaque, hwaddr addr, unsigned size)
         value = 0x5000;
         break;
     case 0x03c:
-    case 0x040:
         value = 0x4000;
+        break;
+    case 0x040:
+        value = s->ant_power ? s->adc4_ant_on : s->adc4_ant_off;
         break;
     default:
         qemu_log_mask(LOG_UNIMP,
@@ -407,6 +417,10 @@ static const Property clarion_motion_sensors_properties[] = {
                        gyro_offset, MOTION_GYRO_DEFAULT_OFFSET),
     DEFINE_PROP_UINT32("gyro-zero", ClarionMotionSensorsState, gyro_zero,
                        MOTION_GYRO_DEFAULT_ZERO),
+    DEFINE_PROP_UINT32("adc4-ant-off", ClarionMotionSensorsState,
+                       adc4_ant_off, 0x4000),
+    DEFINE_PROP_UINT32("adc4-ant-on", ClarionMotionSensorsState,
+                       adc4_ant_on, 0x4000),
     DEFINE_PROP_UINT32("gyro-raw", ClarionMotionSensorsState, gyro_raw,
                        MOTION_GYRO_DEFAULT_ZERO),
 };
