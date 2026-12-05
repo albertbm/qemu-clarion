@@ -75,7 +75,11 @@ the same command line is merged with the first.
 | `gps-course` | `0` | course in degrees |
 | `du-dotclk` | `33333333` | display dot clock in Hz; `0` disables frame ticks. An assumed reference value, not a measured board clock |
 | `du-spi` | `31` | GIC line of the display frame interrupt |
-| `i2c-empty` | `off` | I2C0..I2C2 as empty buses: an immediate NACK instead of a bus timeout |
+| `i2c` | `on` | I2C0..I2C2 controllers and buses; an address with no device NACKs at once. `off` leaves them unmodeled, so every transfer times out after 3 s |
+| `dsp-stub` | `on` | register-file stub for the tuner DSP, I2C0 `0x1c` (requires `i2c=on`) |
+| `video-stub` | `on` | register-file stub for the video decoder, I2C0 `0x44` (requires `i2c=on`) |
+| `tuner-stub` | `on` | register-file stubs for the tuners, I2C1 `0x60` and `0x61` (requires `i2c=on`) |
+| `usb-stub` | `on` | register-file stub for the USB-side chip, I2C2 `0x10` (requires `i2c=on`) |
 | `i2c4` | `on` | Bounded I2C4 controller model at `0xffc73000` (the touchscreen bus) |
 | `i2c4-recorder` | `off` | transaction recorder on I2C4, address `0x24` |
 | `tma460` | `on` | TMA460 touchscreen controller model on I2C4 (requires `i2c4=on`); on the `g214` board a TMA616 at `0x67` instead |
@@ -181,12 +185,18 @@ QY7-series unit (SH-4) is rejected: this machine does not model it.
 A typical configuration with touch:
 
 ```
--M clarion-qy8,du-dotclk=33333333,i2c-empty=on
+-M clarion-qy8,du-dotclk=33333333
 ```
 
 The touchscreen bus, controller, and synthetic profile are enabled by default.
 Disable them explicitly with `i2c4=off,tma460=off,tma460-profile=off` when a
-test needs the original no-touch behavior. `i2c-empty` remains opt-in.
+test needs the original no-touch behavior.
+
+The register-file stubs ACK every transfer, keep what is written and return
+it on reads; an unwritten register reads `0x00`. They stand in for chips the
+audio drivers wait on, so the Audio screen, source switching and the
+engineering menu work without a tuner model. Turn one off to put a real
+model at its address.
 
 ### GNSS receiver
 
@@ -613,7 +623,7 @@ Running:
 ```sh
 QY8_SGX_EXEC=1 QY8_SGX_NULLRENDER=all \
 build-release/qemu-system-arm \
-    -M clarion-qy8,du-dotclk=33333333,i2c-empty=on \
+    -M clarion-qy8,du-dotclk=33333333 \
     -drive if=pflash,format=raw,file=flash-rw.bin \
     -display cocoa,show-cursor=on -serial mon:stdio \
     -plugin file=qy8_m138_plugin.dylib,out=mirror.calls.jsonl,qy8r=libqy8r.dylib,artifacts=<shaders>,lookup=<table.tsv>,lookup_sha256=<sha256 of the table>,mirror=1,present=1
