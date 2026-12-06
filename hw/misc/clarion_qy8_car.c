@@ -63,9 +63,9 @@ struct ClarionQy8CarState {
     bool in_valid, in_ign, in_rev;
     unsigned in_speed;
 
-    bool registered[32];
-    int64_t due[32];
-    unsigned count[32];
+    bool registered[48];
+    int64_t due[48];
+    unsigned count[48];
     unsigned next;
 };
 
@@ -236,9 +236,15 @@ static const CarFrame car_frames[] = {
     { 0x286, 100, 8, NULL },    { 0x5ea, 100, 8, NULL },
     { 0x5c2, 100, 8, NULL },    { 0x5ed, 100, 8, NULL },
     { 0x5f1, 100, 8, NULL },    { 0x57a, 100, 8, NULL },
+    /* G214 groups: STRG, ECM, VDC and IDM */
+    { 0x002, 100, 8, NULL },    { 0x180, 100, 8, NULL },
+    { 0x1f9, 100, 8, NULL },    { 0x551, 100, 8, NULL },
+    { 0x580, 100, 8, NULL },    { 0x284, 100, 8, NULL },
+    { 0x285, 100, 8, NULL },    { 0x354, 100, 8, NULL },
+    { 0x5b0, 100, 8, NULL },
 };
 
-QEMU_BUILD_BUG_ON(ARRAY_SIZE(car_frames) > 32);
+QEMU_BUILD_BUG_ON(ARRAY_SIZE(car_frames) > 48);
 
 static void car_inputs(ClarionQy8CarState *s)
 {
