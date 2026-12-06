@@ -24,6 +24,10 @@
 #define CAR_TICK_NS     (10 * 1000 * 1000)
 #define CAR_MAX_PENDING 8
 
+#define MSG_NOTICE_REG  0x41
+#define MSG_ID_STATUS   0x64    /* sub-CPU: receive state of a monitored ID */
+#define ID_RECEIVING    '3'
+
 #define CAR_MAX_GIDS    281
 #define CAR_SOH         90      /* % */
 #define CAR_BATT_TEMP   10      /* deg C */
@@ -64,6 +68,7 @@ struct ClarionQy8CarState {
     unsigned in_speed;
 
     bool registered[48];
+    bool report[48];            /* ID status still owed to the guest */
     int64_t due[48];
     unsigned count[48];
     unsigned next;
@@ -220,6 +225,20 @@ static void car_50a(ClarionQy8CarState *s, unsigned n, uint8_t *d)
     d[1] = s->ready || s->charging ? 0x10 : 0;
 }
 
+/*
+ * Steering angle (b0,b1 little endian, 0.1 deg) and rate 0. b3 0x05 is a
+ * valid sensor, 0x02 a calibrated one. b4 is a counter under a checksum.
+ */
+static void car_002(ClarionQy8CarState *s, unsigned n, uint8_t *d)
+{
+    uint8_t x;
+
+    d[3] = 0x07;
+    x = d[0] ^ d[1] ^ d[2] ^ d[3];
+    d[4] = n & 0xf;
+    d[4] |= ((x >> 4) ^ (x & 0xf) ^ d[4]) << 4;
+}
+
 /* Periods are the car's, floored at 100 ms to keep the link light. */
 static const CarFrame car_frames[] = {
     { 0x50a, 100, 8, car_50a }, { 0x60d, 100, 8, car_60d },
@@ -237,7 +256,7 @@ static const CarFrame car_frames[] = {
     { 0x5c2, 100, 8, NULL },    { 0x5ed, 100, 8, NULL },
     { 0x5f1, 100, 8, NULL },    { 0x57a, 100, 8, NULL },
     /* G214 groups: STRG, ECM, VDC and IDM */
-    { 0x002, 100, 8, NULL },    { 0x180, 100, 8, NULL },
+    { 0x002, 100, 5, car_002 }, { 0x180, 100, 8, NULL },
     { 0x1f9, 100, 8, NULL },    { 0x551, 100, 8, NULL },
     { 0x580, 100, 8, NULL },    { 0x284, 100, 8, NULL },
     { 0x285, 100, 8, NULL },    { 0x354, 100, 8, NULL },
@@ -331,6 +350,13 @@ static void car_send(ClarionQy8CarState *s, int64_t now)
         if (!s->registered[i] || now < s->due[i]) {
             continue;
         }
+        if (s->report[i]) {
+            /* CAN.dll holds a cyclic ID as lost until the sub CPU says so */
+            uint8_t st[4] = { MSG_ID_STATUS, f->id >> 8, f->id, ID_RECEIVING };
+
+            clarion_scpu_send(s->scpu, st, sizeof(st));
+            s->report[i] = false;
+        }
         if (f->build) {
             f->build(s, s->count[i], data);
         }
@@ -362,12 +388,14 @@ static void car_body(void *opaque, const uint8_t *b, unsigned len)
     ClarionQy8CarState *s = opaque;
     uint8_t c = b[0];
 
-    if (c == 0x41 && len >= 7) {
+    if (c == MSG_NOTICE_REG && len >= 7) {
         unsigned id = b[5] << 8 | b[6];
 
         for (unsigned i = 0; i < ARRAY_SIZE(car_frames); i++) {
             if (car_frames[i].id == id) {
                 s->registered[i] = true;
+                /* b2 '1' asks for receive monitoring */
+                s->report[i] = b[2] == '1';
             }
         }
     } else if ((c & 0xf0) == 0x40 && len >= 7) {
