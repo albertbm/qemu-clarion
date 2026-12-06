@@ -1761,7 +1761,8 @@ typedef struct Qy8BoardProperties {
 } Qy8BoardProperties;
 
 static const Qy8BoardProperties qy8_board_properties[] = {
-    { "g214", true, 0x040, 0x4000, 0x4000, 0x4000 },
+    /* G214 navdrv reads the same ADC channels as G218 (PROD driver type 2) */
+    { "g214", true, 0x030, 0x5000, 0x9000, 0x8000 },
     /* G218 antenna check: (off - on) / 10 must be 0x54..0x3ba, here 410 */
     { "g218", false, 0x030, 0x5000, 0x9000, 0x8000 },
 };

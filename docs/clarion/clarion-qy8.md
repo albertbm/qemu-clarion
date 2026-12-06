@@ -527,13 +527,13 @@ The QY8's GIC SPI 109 is level-sensitive. A short pulse can disappear before
 the CPU acknowledges it, so the shared device holds the IRQ high at each
 100 ms latch until the guest reads SPDPLS-B `+0x10`; that read lowers the
 line and allows the guest to re-enable the interrupt. QY7 retains its pulse
-and INT2 path. For the gyro, QY7 uses A `+0x30` with zero `0x5000`. QY8 G214 reads the gyro
-at A `+0x40` with zero `0x4000`. QY8 G218 reads channel 0 at A `+0x30` with
-zero `0x5000`. Its GPS antenna check (model driver type 2 in the PROD
-block, not 0x23) reads channel 4 at `+0x40` with antenna power off, then on
-(BCTL `+0x04` bit 2), and needs `(off - on) / 10` in `0x54..0x3ba`. G218
-returns `0x9000` off and `0x8000` on. The device's `gyro-offset`, `gyro-zero`,
-`adc4-ant-off` and `adc4-ant-on` properties select these layouts, and `board=` picks them for QY8; the
+and INT2 path. For the gyro, QY7 uses A `+0x30` with zero `0x5000`. QY8 G214
+and G218 read channel 0 at A `+0x30` with the same zero. Their GPS antenna
+check (model driver type 2 in the PROD block, not 0x23) reads channel 4 at
+`+0x40` with antenna power off, then on (BCTL `+0x04` bit 2), and needs
+`(off - on) / 10` in `0x54..0x3ba`. Both return `0x9000` off and `0x8000` on.
+The device's `gyro-offset`, `gyro-zero`, `adc4-ant-off` and `adc4-ant-on`
+properties select these layouts, and `board=` picks them for QY8; the
 QY7 scale and yaw-rate sign are shared. Trace actual register reads with:
 
 ```sh
