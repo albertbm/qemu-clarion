@@ -1,11 +1,11 @@
 /*
- * Display Micom, the Clarion QY8XXX panel microcontroller.
+ * Display Micom, the Clarion display panel microcontroller.
  *
- * On the real board, this is a separate chip in the display unit, connected
- * to the main SoC over SCIF1. It is distinct from the board's companion MCU
- * on SCIF4 (hw/misc/clarion_micom.c): the link, guest driver, and frame body
- * format differ. Without a panel response, `lcddrv.dll` never signals ACM
- * module 129, and DrawOi renders its first frame only after the wait times out.
+ * On the real board, this is a separate chip in the display unit (QY7 machine:
+ * SCIF3, QY8 machine: SCIF1). It is distinct from the board's companion MCU on
+ * SCIF4 (hw/misc/clarion_micom.c): the link, guest driver, and frame body format
+ * differ. Without a panel response, `lcddrv.dll` never signals ACM module 129,
+ * and DrawOi renders its first frame only after the wait times out.
  *
  * The protocol was derived from lcddrv.dll, not documentation.
  *
@@ -51,7 +51,10 @@
  * Payload-free control completions are also supported: keepalive 0x71
  * (SH4 0x03cf6874, ARM 0xef718764), settings ready 0x42 (SH4 0x03cf677c)
  * and settings report completion 0x43 (SH4 0x03cf679e). Their receive
- * handlers read no response payload. Unsupported commands receive ACK.
+ * handlers read no response payload. On the synthetic profile, HU -> panel
+ * 0x40 (40 xx 31 10: screen power '0'/'1', illumination, backlight level
+ * 0x10) is a separate display/backlight control command; unsupported commands
+ * receive ACK.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -94,10 +97,22 @@ typedef struct DispFrame {
 #define CMD_INFO_REQ        0x23    /* HU -> panel: information request */
 #define CMD_INFO_RSP        0x24    /* panel -> HU: version/UnitID/PartNum */
 #define CMD_LINK_UP         0x25    /* HU -> panel: link up */
-#define CMD_READY           0x40    /* panel -> HU: QY8 ready */
+/*
+ * panel -> HU: ready. ARM lcddrv 0xef718674 moves link state 1 -> 2 and
+ * signals ACM module 129; SH-4 lcddrv has no handler (logged as DEFAULT).
+ * Sent only by the synthetic profile. HU -> panel 0x40 is a different
+ * command (40 xx 31 10), see the file header.
+ */
+#define CMD_READY           0x40
 #define CMD_SETTINGS        0x42
 #define CMD_REPORT          0x43
-#define CMD_INTERNAL_STS    0x70    /* QY7 panel -> HU: internal status */
+/*
+ * panel -> HU: internal status, DATA[1] = '1' OK / '0' error. SH-4 lcddrv
+ * 0x03cf689c -> 0x03cf6380 only logs SYS_DIAGLOG_F_DISP_INTERNAL OK/ERROR
+ * and sends nothing back; ARM lcddrv handling not checked. Sent by the
+ * 470-2754-05 panel after 0x25 (hardware log).
+ */
+#define CMD_INTERNAL_STS    0x70
 #define CMD_KEEPALIVE       0x71
 #define CMD_TOUCH           0x51
 #define CMD_PANEL_KEY       0x34
@@ -117,6 +132,11 @@ typedef struct DispFrame {
 /* Refill the rest of the frame as the driver frees the FIFO. */
 #define DISP_FILL_NS        (1 * 1000 * 1000)
 
+typedef enum {
+    DISP_KEYS_PANEL,        /* row / jpn key tables (selected by panel=) */
+    DISP_KEYS_470_2754_05,  /* 470-2754-05 panel key codes */
+} DispKeyCol;
+
 typedef struct DispChipProfile {
     const char *name;
     bool wait_ack;
@@ -126,13 +146,15 @@ typedef struct DispChipProfile {
     size_t partnum_len;
     uint8_t link_reply[2];
     size_t link_reply_len;
+    DispKeyCol key_col;
+    bool has_knobs;
 } DispChipProfile;
 
 static const DispChipProfile disp_chip_profiles[] = {
     {
         /*
-         * SYNTHETIC profile (default, QY8): no ACK wait on panel TX,
-         * synthetic identity, 0x40 ready on 0x25.
+         * SYNTHETIC profile (default; used by the QY8 machines): no ACK wait
+         * on panel TX, synthetic identity, 0x40 ready on 0x25, rotary knobs.
          */
         .name = "synthetic",
         .wait_ack = false,
@@ -142,10 +164,12 @@ static const DispChipProfile disp_chip_profiles[] = {
         .partnum_len = 11,
         .link_reply = { CMD_READY },
         .link_reply_len = 1,
+        .key_col = DISP_KEYS_PANEL,
+        .has_knobs = true,
     },
     {
         /*
-         * QY7 hardware panel chip observed on SCIF3 (hw-qy7-6):
+         * Hardware panel chip 470-2754-05 observed on SCIF3 (PROVEN):
          * Version 0x30 ('0'), UnitID 0x73 ('s'), PartNum "470-2754-05\0".
          */
         .name = "470-2754-05",
@@ -156,6 +180,8 @@ static const DispChipProfile disp_chip_profiles[] = {
         .partnum_len = 11,
         .link_reply = { CMD_INTERNAL_STS, 0x31 },
         .link_reply_len = 2,
+        .key_col = DISP_KEYS_470_2754_05,
+        .has_knobs = false,
     },
 };
 
@@ -192,7 +218,6 @@ struct ClarionDispMicomState {
     uint16_t touch_y;
     bool touch_down;
     bool touch_dirty;
-    bool key_input;
     bool can_key_input;
     QemuInputHandlerState *key_input_handler;
     uint32_t key_down_mask;
@@ -467,7 +492,7 @@ static void disp_frame(ClarionDispMicomState *s)
     }
 }
 
-/* --- synthetic QY7 touch input ---------------------------------------- */
+/* --- touch input ------------------------------------------------------- */
 
 static void disp_touch_event(DeviceState *dev, QemuConsole *src,
                              QemuInputEvent *evt)
@@ -612,24 +637,25 @@ void clarion_dispmicom_wheel(int detents)
 
 
 /*
- * Host keyboard -> panel keys. One table for every unit, so a host key presses
- * the same function on QY7 and QY8. Each row carries the QY7 code (panel frame
- * 0x34, or MCAN PUSH_SW when qy7_can) and the QY8 codes for the row and jpn
- * panels, from the kepdrv InputLcdKey tables. NO_CODE: no proven code on that
- * unit. F1..F9 are the original QY8 aliases.
+ * Host keyboard -> panel keys. One table for every chip profile, so a host
+ * key triggers the same function across panels. Each row carries the
+ * 470-2754-05 code (panel frame 0x34, or machine MCAN PUSH_SW when via_mcan
+ * and can-key-input=on) and the row/jpn panel codes from kepdrv InputLcdKey.
+ * NO_CODE: no proven code for that panel. F1..F9 are the original row/jpn
+ * aliases.
  */
 #define NO_CODE (-1)
 
 typedef struct DispKeyMap {
     unsigned int host;          /* Linux input code */
-    int qy7;
-    bool qy7_can;
-    int qy8_row;
-    int qy8_jpn;
+    int code_470;
+    bool via_mcan;              /* routed via machine MCAN when can-key-input=on */
+    int row;
+    int jpn;
 } DispKeyMap;
 
 static const DispKeyMap disp_key_map[] = {
-    /* host            QY7      MCAN   QY8 row  QY8 jpn */
+    /* host            470      MCAN   row      jpn */
     { KEY_M,           0x0c,    true,  0x00,    0x32 },     /* MAP/VOICE */
     { KEY_N,           0x44,    true,  0x13,    0x01 },     /* MENU */
     { KEY_T,           0x31,    true,  NO_CODE, NO_CODE },  /* STATUS */
@@ -656,8 +682,9 @@ static const DispKeyMap disp_key_map[] = {
 };
 
 /*
- * QY8 knobs from the host keyboard: Up/Down (or PageUp/PageDown) turn TUNE,
- * =/- turn VOL. Arrows because laptop keyboards have no PageUp/PageDown.
+ * Rotary knobs from the host keyboard (on profiles with has_knobs=true):
+ * Up/Down (or PageUp/PageDown) turn TUNE, =/- turn VOL. Arrows because
+ * laptop keyboards have no PageUp/PageDown.
  */
 static bool disp_knob_key(ClarionDispMicomState *s, QemuInputEvent *evt)
 {
@@ -688,8 +715,10 @@ static bool disp_knob_key(ClarionDispMicomState *s, QemuInputEvent *evt)
 }
 
 /*
- * key-input=on selects the QY7 codes: panel keys wait for the guest's DLE ACK,
- * MCAN keys need can-key-input=on. Otherwise the QY8 codes for panel=row|jpn.
+ * Map host key events using s->chip->key_col (470-2754-05 vs panel=row|jpn).
+ * Keys marked via_mcan on 470-2754-05 are forwarded through the machine's MCAN
+ * path when can-key-input=on instead of a panel frame. Panel frames go through
+ * disp_queue, which applies the chip profile's ACK policy.
  */
 static void disp_key_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
@@ -705,7 +734,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     if (evt->type != INPUT_EVENT_KIND_KEY) {
         return;
     }
-    if (!s->key_input && disp_knob_key(s, evt)) {
+    if (s->chip->has_knobs && disp_knob_key(s, evt)) {
         return;
     }
     for (i = 0; i < ARRAY_SIZE(disp_key_map); i++) {
@@ -717,13 +746,13 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     if (!k) {
         return;
     }
-    if (s->key_input) {
-        code = k->qy7;
-        if (code == NO_CODE || (k->qy7_can && !s->can_key_input)) {
+    if (s->chip->key_col == DISP_KEYS_470_2754_05) {
+        code = k->code_470;
+        if (code == NO_CODE || (k->via_mcan && !s->can_key_input)) {
             return;
         }
     } else {
-        code = s->panel_jpn ? k->qy8_jpn : k->qy8_row;
+        code = s->panel_jpn ? k->jpn : k->row;
         if (code == NO_CODE) {
             return;
         }
@@ -743,7 +772,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
         s->key_down_mask &= ~bit;
     }
 
-    if (s->key_input && k->qy7_can) {
+    if (s->chip->key_col == DISP_KEYS_470_2754_05 && k->via_mcan) {
         if (s->can_key) {
             s->can_key(s->can_key_opaque, code, evt->key.down);
         }
@@ -833,10 +862,6 @@ static void disp_set_key_raw(Object *obj, const char *value, Error **errp)
     const char *p = value;
     unsigned len = 0;
 
-    if (!s->key_input) {
-        error_setg(errp, "raw panel keys are enabled only on QY7");
-        return;
-    }
     while (*p) {
         char *end;
         unsigned long byte;
@@ -924,10 +949,6 @@ static void clarion_dispmicom_realize(DeviceState *dev, Error **errp)
     s->tx = timer_new_ns(QEMU_CLOCK_VIRTUAL, disp_tx_expire, s);
     s->key_input_handler = qemu_input_handler_register(dev, &disp_key_handler);
     qemu_input_handler_activate(s->key_input_handler);
-    if (s->key_input) {
-        object_property_add_str(OBJECT(s), "key-raw", NULL,
-                                disp_set_key_raw);
-    }
     if (s->touch_input) {
         s->input_handler =
             qemu_input_handler_register(dev, &disp_touch_handler);
@@ -989,7 +1010,6 @@ static void disp_chip_set(Object *obj, const char *value, Error **errp)
 
 static const Property clarion_dispmicom_props[] = {
     DEFINE_PROP_BOOL("touch-input", ClarionDispMicomState, touch_input, false),
-    DEFINE_PROP_BOOL("key-input", ClarionDispMicomState, key_input, false),
     DEFINE_PROP_BOOL("can-key-input", ClarionDispMicomState, can_key_input,
                      false),
 };
@@ -1005,6 +1025,7 @@ static void clarion_dispmicom_class_init(ObjectClass *klass, const void *data)
     dc->unrealize = clarion_dispmicom_unrealize;
     rc->phases.hold = clarion_dispmicom_reset_hold;
     object_class_property_add_str(klass, "key", NULL, disp_set_key);
+    object_class_property_add_str(klass, "key-raw", NULL, disp_set_key_raw);
     object_class_property_add_str(klass, "frame", NULL, disp_set_frame);
     object_class_property_add_str(klass, "panel", disp_panel_get,
                                   disp_panel_set);
