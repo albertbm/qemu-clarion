@@ -126,14 +126,13 @@ typedef struct DispChipProfile {
     size_t partnum_len;
     uint8_t link_reply[2];
     size_t link_reply_len;
-    bool echo_payload;
 } DispChipProfile;
 
 static const DispChipProfile disp_chip_profiles[] = {
     {
         /*
          * SYNTHETIC profile (default, QY8): no ACK wait on panel TX,
-         * synthetic identity, 0x40 ready on 0x25, single-byte 0x42/0x43.
+         * synthetic identity, 0x40 ready on 0x25.
          */
         .name = "synthetic",
         .wait_ack = false,
@@ -143,7 +142,6 @@ static const DispChipProfile disp_chip_profiles[] = {
         .partnum_len = 11,
         .link_reply = { CMD_READY },
         .link_reply_len = 1,
-        .echo_payload = false,
     },
     {
         /*
@@ -158,7 +156,6 @@ static const DispChipProfile disp_chip_profiles[] = {
         .partnum_len = 11,
         .link_reply = { CMD_INTERNAL_STS, 0x31 },
         .link_reply_len = 2,
-        .echo_payload = true,
     },
 };
 
@@ -455,19 +452,13 @@ static void disp_frame(ClarionDispMicomState *s)
         break;
 
     case CMD_SETTINGS:
-        if (s->chip->echo_payload) {
-            disp_queue(s, s->body, s->body_len);
-        } else {
-            disp_queue(s, (const uint8_t[]){ CMD_SETTINGS }, 1);
-        }
-        break;
-
     case CMD_REPORT:
-        if (s->chip->echo_payload) {
-            disp_queue(s, s->body, s->body_len);
-        } else {
-            disp_queue(s, (const uint8_t[]){ CMD_REPORT }, 1);
-        }
+        /*
+         * Hardware panel (hw-qy7-6) echoes the command payload; SH-4
+         * handlers 0x03cf677c/0x03cf679e ignore response payload, and
+         * QY8 does not send 0x42/0x43.
+         */
+        disp_queue(s, s->body, s->body_len);
         break;
 
     default:
