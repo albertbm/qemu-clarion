@@ -73,23 +73,21 @@
 #define ACK     0x06
 #define NAK     0x15
 
-#define DISP_MAX_DATA           64
-#define DISP_KEY_ACK_TIMEOUT_NS (500 * 1000 * 1000)
-#define DISP_KEY_ACK_RETRIES    3
+#define DISP_MAX_DATA       64
 /*
- * From QY7 lcddrv.dll LinkWatchTimerThread (0x03cf81d4..0x03cf81e6):
- * 60 ms ACK timeout for standard commands (400 ms only for 0x7c).
- * Hardware logs (hw-qy7-6) show unacknowledged panel frames repeat once.
+ * 1 retry: PROVEN from QY7 hardware logs (hw-qy7-6: unacknowledged panel
+ * frames repeat once).
+ * 60 ms timeout: INFERENCE from QY7 lcddrv.dll LinkWatchTimerThread
+ * (0x03cf81d4..0x03cf81e6, HU timeout); consistent with hardware where a
+ * ~110 ms delayed ACK still caused a repeat (panel timeout < ~80 ms).
  */
-#define DISP_QY7_ACK_TIMEOUT_NS (60 * 1000 * 1000)
-#define DISP_QY7_ACK_RETRIES    1
+#define DISP_ACK_TIMEOUT_NS (60 * 1000 * 1000)
+#define DISP_ACK_RETRIES    1
 
 typedef struct DispFrame {
     GByteArray *bytes;
     bool wait_ack;
     uint8_t cmd;
-    unsigned max_retries;
-    int64_t ack_timeout_ns;
 } DispFrame;
 
 /* Command codes decoded from lcddrv.dll. */
@@ -119,16 +117,50 @@ typedef struct DispFrame {
 /* Refill the rest of the frame as the driver frees the FIFO. */
 #define DISP_FILL_NS        (1 * 1000 * 1000)
 
-/*
- * QY7 hardware panel identity observed on SCIF3 (hw-qy7-6):
- * Version 0x30 ('0'), UnitID 0x73 ('s'), PartNum "470-2754-05\0".
- */
-#define QY7_DISP_VERSION    0x30
-#define QY7_DISP_UNIT_ID    0x73
-static const char qy7_disp_partnum[12] = "470-2754-05";
-#define DISP_VERSION        0x01
-#define DISP_UNIT_ID        0x01
-static const char disp_partnum[11] = "QEMUDISP001";
+typedef struct DispChipProfile {
+    const char *name;
+    bool wait_ack;
+    uint8_t version;
+    uint8_t unit_id;
+    const char *partnum;
+    size_t partnum_len;
+    uint8_t link_reply[2];
+    size_t link_reply_len;
+    bool echo_payload;
+} DispChipProfile;
+
+static const DispChipProfile disp_chip_profiles[] = {
+    {
+        /*
+         * SYNTHETIC profile (default, QY8): no ACK wait on panel TX,
+         * synthetic identity, 0x40 ready on 0x25, single-byte 0x42/0x43.
+         */
+        .name = "synthetic",
+        .wait_ack = false,
+        .version = 0x01,
+        .unit_id = 0x01,
+        .partnum = "QEMUDISP001",
+        .partnum_len = 11,
+        .link_reply = { CMD_READY },
+        .link_reply_len = 1,
+        .echo_payload = false,
+    },
+    {
+        /*
+         * QY7 hardware panel chip observed on SCIF3 (hw-qy7-6):
+         * Version 0x30 ('0'), UnitID 0x73 ('s'), PartNum "470-2754-05\0".
+         */
+        .name = "470-2754-05",
+        .wait_ack = true,
+        .version = 0x30,
+        .unit_id = 0x73,
+        .partnum = "470-2754-05",
+        .partnum_len = 11,
+        .link_reply = { CMD_INTERNAL_STS, 0x31 },
+        .link_reply_len = 2,
+        .echo_payload = true,
+    },
+};
 
 typedef enum {
     RX_IDLE,            /* waiting for DLE */
@@ -174,6 +206,7 @@ struct ClarionDispMicomState {
     uint8_t key_held;
 
     bool panel_jpn;             /* code table: false = row (0x10180201), true = jpn (0x10180202) */
+    const DispChipProfile *chip;
 };
 
 static void disp_frame_free(DispFrame *frame)
@@ -236,38 +269,8 @@ static void disp_queue(ClarionDispMicomState *s, const uint8_t *data,
     DispFrame *frame = g_new0(DispFrame, 1);
 
     frame->bytes = disp_build(data, len);
-    g_queue_push_tail(s->frames, frame);
-    if (!s->cur && !s->awaiting_ack) {
-        disp_arm(s, DISP_FILL_NS);
-    }
-}
-
-static void disp_queue_key(ClarionDispMicomState *s, const uint8_t *data,
-                           unsigned len)
-{
-    DispFrame *frame = g_new0(DispFrame, 1);
-
-    frame->bytes = disp_build(data, len);
-    frame->wait_ack = true;
+    frame->wait_ack = s->chip->wait_ack;
     frame->cmd = len ? data[0] : 0;
-    frame->max_retries = DISP_KEY_ACK_RETRIES;
-    frame->ack_timeout_ns = DISP_KEY_ACK_TIMEOUT_NS;
-    g_queue_push_tail(s->frames, frame);
-    if (!s->cur && !s->awaiting_ack) {
-        disp_arm(s, DISP_FILL_NS);
-    }
-}
-
-static void disp_queue_qy7(ClarionDispMicomState *s, const uint8_t *data,
-                           unsigned len)
-{
-    DispFrame *frame = g_new0(DispFrame, 1);
-
-    frame->bytes = disp_build(data, len);
-    frame->wait_ack = true;
-    frame->cmd = len ? data[0] : 0;
-    frame->max_retries = DISP_QY7_ACK_RETRIES;
-    frame->ack_timeout_ns = DISP_QY7_ACK_TIMEOUT_NS;
     g_queue_push_tail(s->frames, frame);
     if (!s->cur && !s->awaiting_ack) {
         disp_arm(s, DISP_FILL_NS);
@@ -297,7 +300,7 @@ static void disp_tx_expire(void *opaque)
 
     if (!s->cur) {
         if (s->awaiting_ack) {
-            if (s->ack_retries >= s->awaiting_ack->max_retries) {
+            if (s->ack_retries >= DISP_ACK_RETRIES) {
                 trace_clarion_dispmicom_ack_status(
                     qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
                     s->awaiting_ack->cmd, "timeout", s->ack_retries);
@@ -356,7 +359,7 @@ static void disp_tx_expire(void *opaque)
             s->awaiting_ack = s->cur;
             s->cur = NULL;
             s->cur_off = 0;
-            disp_arm(s, s->awaiting_ack->ack_timeout_ns);
+            disp_arm(s, DISP_ACK_TIMEOUT_NS);
             return;
         }
         disp_frame_free(s->cur);
@@ -392,7 +395,7 @@ static void disp_guest_ack(ClarionDispMicomState *s, uint8_t code)
             qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
             s->awaiting_ack->cmd, "nak", s->ack_retries);
         trace_clarion_dispmicom_key_nak(s->ack_retries);
-        if (s->ack_retries >= s->awaiting_ack->max_retries) {
+        if (s->ack_retries >= DISP_ACK_RETRIES) {
             disp_frame_free(s->awaiting_ack);
             s->awaiting_ack = NULL;
             s->ack_retries = 0;
@@ -413,21 +416,13 @@ static void disp_guest_ack(ClarionDispMicomState *s, uint8_t code)
 
 static void disp_send_info(ClarionDispMicomState *s)
 {
-    uint8_t data[3 + 12];
+    uint8_t data[3 + 12] = { 0 };
 
     data[0] = CMD_INFO_RSP;
-    if (s->key_input) {
-        data[1] = QY7_DISP_VERSION;
-        data[2] = QY7_DISP_UNIT_ID;
-        memcpy(&data[3], qy7_disp_partnum, sizeof(qy7_disp_partnum));
-        disp_queue_qy7(s, data, sizeof(data));
-    } else {
-        data[1] = DISP_VERSION;
-        data[2] = DISP_UNIT_ID;
-        memcpy(&data[3], disp_partnum, sizeof(disp_partnum));
-        data[3 + sizeof(disp_partnum)] = 0x00;
-        disp_queue(s, data, sizeof(data));
-    }
+    data[1] = s->chip->version;
+    data[2] = s->chip->unit_id;
+    memcpy(&data[3], s->chip->partnum, s->chip->partnum_len);
+    disp_queue(s, data, sizeof(data));
 }
 
 static void disp_frame(ClarionDispMicomState *s)
@@ -452,32 +447,24 @@ static void disp_frame(ClarionDispMicomState *s)
 
     case CMD_LINK_UP:
         s->linked = true;
-        if (s->key_input) {
-            disp_queue_qy7(s, (const uint8_t[]){ CMD_INTERNAL_STS, 0x31 }, 2);
-        } else {
-            disp_queue(s, (const uint8_t[]){ CMD_READY }, 1);
-        }
+        disp_queue(s, s->chip->link_reply, s->chip->link_reply_len);
         break;
 
     case CMD_KEEPALIVE:
-        if (s->key_input) {
-            disp_queue_qy7(s, (const uint8_t[]){ CMD_KEEPALIVE }, 1);
-        } else {
-            disp_queue(s, (const uint8_t[]){ CMD_KEEPALIVE }, 1);
-        }
+        disp_queue(s, (const uint8_t[]){ CMD_KEEPALIVE }, 1);
         break;
 
     case CMD_SETTINGS:
-        if (s->key_input) {
-            disp_queue_qy7(s, s->body, s->body_len);
+        if (s->chip->echo_payload) {
+            disp_queue(s, s->body, s->body_len);
         } else {
             disp_queue(s, (const uint8_t[]){ CMD_SETTINGS }, 1);
         }
         break;
 
     case CMD_REPORT:
-        if (s->key_input) {
-            disp_queue_qy7(s, s->body, s->body_len);
+        if (s->chip->echo_payload) {
+            disp_queue(s, s->body, s->body_len);
         } else {
             disp_queue(s, (const uint8_t[]){ CMD_REPORT }, 1);
         }
@@ -773,11 +760,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     }
     data[1] = code | (evt->key.down ? KEY_PRESSED : 0);
     trace_clarion_dispmicom_panel_key(code, evt->key.down);
-    if (s->key_input) {
-        disp_queue_key(s, data, sizeof(data));
-    } else {
-        disp_queue(s, data, sizeof(data));
-    }
+    disp_queue(s, data, sizeof(data));
 }
 
 static const QemuInputHandler disp_key_handler = {
@@ -893,7 +876,7 @@ static void disp_set_key_raw(Object *obj, const char *value, Error **errp)
         return;
     }
     disp_trace("key-raw", data, len);
-    disp_queue_key(s, data, len);
+    disp_queue(s, data, len);
 }
 
 void clarion_dispmicom_set_sink(DeviceState *dev, ClarionDispMicomSink fn,
@@ -943,6 +926,9 @@ static void clarion_dispmicom_realize(DeviceState *dev, Error **errp)
 {
     ClarionDispMicomState *s = CLARION_DISPMICOM(dev);
 
+    if (!s->chip) {
+        s->chip = &disp_chip_profiles[0];
+    }
     s->frames = g_queue_new();
     s->tx = timer_new_ns(QEMU_CLOCK_VIRTUAL, disp_tx_expire, s);
     s->key_input_handler = qemu_input_handler_register(dev, &disp_key_handler);
@@ -989,6 +975,27 @@ static void disp_panel_set(Object *obj, const char *value, Error **errp)
     }
 }
 
+static char *disp_chip_get(Object *obj, Error **errp)
+{
+    ClarionDispMicomState *s = CLARION_DISPMICOM(obj);
+
+    return g_strdup(s->chip ? s->chip->name : disp_chip_profiles[0].name);
+}
+
+static void disp_chip_set(Object *obj, const char *value, Error **errp)
+{
+    ClarionDispMicomState *s = CLARION_DISPMICOM(obj);
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(disp_chip_profiles); i++) {
+        if (!strcmp(value, disp_chip_profiles[i].name)) {
+            s->chip = &disp_chip_profiles[i];
+            return;
+        }
+    }
+    error_setg(errp, "chip: expected synthetic or 470-2754-05");
+}
+
 static const Property clarion_dispmicom_props[] = {
     DEFINE_PROP_BOOL("touch-input", ClarionDispMicomState, touch_input, false),
     DEFINE_PROP_BOOL("key-input", ClarionDispMicomState, key_input, false),
@@ -1010,6 +1017,8 @@ static void clarion_dispmicom_class_init(ObjectClass *klass, const void *data)
     object_class_property_add_str(klass, "frame", NULL, disp_set_frame);
     object_class_property_add_str(klass, "panel", disp_panel_get,
                                   disp_panel_set);
+    object_class_property_add_str(klass, "chip", disp_chip_get,
+                                  disp_chip_set);
 }
 
 static const TypeInfo clarion_dispmicom_types[] = {
