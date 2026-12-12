@@ -1166,8 +1166,8 @@ static void qy7_init(MachineState *machine)
     scif3->dma_feed = clarion_hpbdma_feed;
     scif3->dma_eod = clarion_hpbdma_eod;
     dispmicom = qdev_new(TYPE_CLARION_DISPMICOM);
+    qdev_prop_set_string(dispmicom, "chip", "470-2754-05");
     qdev_prop_set_bit(dispmicom, "touch-input", true);
-    qdev_prop_set_bit(dispmicom, "key-input", true);
     qdev_prop_set_bit(dispmicom, "can-key-input", true);
     object_property_add_child(qdev_get_machine(), "qy7-dispmicom",
                               OBJECT(dispmicom));

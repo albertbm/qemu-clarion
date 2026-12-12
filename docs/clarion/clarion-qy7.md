@@ -413,6 +413,21 @@ build-release/qemu-clarion --read-only --headless NOR SD \
     -trace 'clarion_dispmicom_*'
 ```
 
+## Display panel protocol (SCIF3)
+
+On QY7 (`chip=470-2754-05`), the display microcontroller on SCIF3 uses
+`DLE STX … DLE ETX BCC` framing (9600 8O1) with `DLE` byte stuffing and
+two-byte `10 06` (ACK) / `10 15` (NAK) outside frames. Every panel frame
+waits for a guest `10 06` ACK and repeats once if unacknowledged (PROVEN
+from hardware logs); the model uses a 60 ms timeout (INFERENCE from
+`lcddrv.dll` `LinkWatchTimerThread` at `0x03cf81d4..0x03cf81e6`, consistent
+with hardware where a ~110 ms delayed ACK still triggered a repeat):
+
+- `23` -> `10 06`, then `24 30 73 "470-2754-05" 00`
+- `25` -> `10 06`, then `70 31` (internal status OK)
+- `42 …` / `43 …` -> `10 06`, then echoes `42 …` / `43 …` with command payload
+- `71` -> `10 06`, then `71`
+
 Other guest-driven model diagnostics using `LOG_GUEST_ERROR` are available
 with `-d guest_errors`; this category can be verbose. Launcher messages, unit identification, and real
 errors remain visible without these flags.
