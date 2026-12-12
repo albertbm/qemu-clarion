@@ -3,9 +3,9 @@
  *
  * On the real board, this is a separate chip in the display unit (QY7 machine:
  * SCIF3, QY8 machine: SCIF1). It is distinct from the board's companion MCU on
- * SCIF4 (hw/misc/clarion_micom.c): the link, guest driver, and frame body format
- * differ. Without a panel response, `lcddrv.dll` never signals ACM module 129,
- * and DrawOi renders its first frame only after the wait times out.
+ * SCIF4 (hw/misc/clarion_micom.c): the link, guest driver, and frame body
+ * format differ. Without a panel response, `lcddrv.dll` never signals ACM
+ * module 129, and DrawOi renders its first frame only after the wait times out.
  *
  * The protocol was derived from lcddrv.dll, not documentation.
  *
@@ -51,10 +51,9 @@
  * Payload-free control completions are also supported: keepalive 0x71
  * (SH4 0x03cf6874, ARM 0xef718764), settings ready 0x42 (SH4 0x03cf677c)
  * and settings report completion 0x43 (SH4 0x03cf679e). Their receive
- * handlers read no response payload. On the synthetic profile, HU -> panel
- * 0x40 (40 xx 31 10: screen power '0'/'1', illumination, backlight level
- * 0x10) is a separate display/backlight control command; unsupported commands
- * receive ACK.
+ * handlers read no response payload. ARM lcddrv also sends HU -> panel 0x40
+ * (40 xx 31 10: screen power '0'/'1', illumination, backlight level 0x10), a
+ * separate display/backlight control command; unsupported commands receive ACK.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -147,7 +146,7 @@ typedef struct DispChipProfile {
     uint8_t link_reply[2];
     size_t link_reply_len;
     DispKeyCol key_col;
-    bool has_knobs;
+    bool knobs_modelled;
 } DispChipProfile;
 
 static const DispChipProfile disp_chip_profiles[] = {
@@ -165,12 +164,13 @@ static const DispChipProfile disp_chip_profiles[] = {
         .link_reply = { CMD_READY },
         .link_reply_len = 1,
         .key_col = DISP_KEYS_PANEL,
-        .has_knobs = true,
+        .knobs_modelled = true,
     },
     {
         /*
          * Hardware panel chip 470-2754-05 observed on SCIF3 (PROVEN):
          * Version 0x30 ('0'), UnitID 0x73 ('s'), PartNum "470-2754-05\0".
+         * Knob frames not modelled for 470-2754-05: codes unknown.
          */
         .name = "470-2754-05",
         .wait_ack = true,
@@ -181,7 +181,7 @@ static const DispChipProfile disp_chip_profiles[] = {
         .link_reply = { CMD_INTERNAL_STS, 0x31 },
         .link_reply_len = 2,
         .key_col = DISP_KEYS_470_2754_05,
-        .has_knobs = false,
+        .knobs_modelled = false,
     },
 };
 
@@ -649,7 +649,7 @@ void clarion_dispmicom_wheel(int detents)
 typedef struct DispKeyMap {
     unsigned int host;          /* Linux input code */
     int code_470;
-    bool via_mcan;              /* routed via machine MCAN when can-key-input=on */
+    bool via_mcan;              /* via machine MCAN when can-key-input=on */
     int row;
     int jpn;
 } DispKeyMap;
@@ -682,7 +682,7 @@ static const DispKeyMap disp_key_map[] = {
 };
 
 /*
- * Rotary knobs from the host keyboard (on profiles with has_knobs=true):
+ * Rotary knobs from the host keyboard (on profiles with knobs_modelled=true):
  * Up/Down (or PageUp/PageDown) turn TUNE, =/- turn VOL. Arrows because
  * laptop keyboards have no PageUp/PageDown.
  */
@@ -734,7 +734,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     if (evt->type != INPUT_EVENT_KIND_KEY) {
         return;
     }
-    if (s->chip->has_knobs && disp_knob_key(s, evt)) {
+    if (s->chip->knobs_modelled && disp_knob_key(s, evt)) {
         return;
     }
     for (i = 0; i < ARRAY_SIZE(disp_key_map); i++) {
