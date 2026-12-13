@@ -2,9 +2,11 @@
  * Clarion QY7 SH-4A watchdog timer.
  *
  * The register layout and counter widths follow the SH7785 Hardware Manual,
- * section 16. QY7 is an SH77722; the peripheral clock used by its WDT has not
- * been measured yet. The machine property wdt-pclk therefore supplies a
- * documented provisional value and permits board-specific overrides.
+ * section 16. QY7 is an SH77722. Four hardware marker samples measured a
+ * mean WDT/TMU ratio of 4.01633 (PROVEN). The 10,542,872 Hz absolute rate is
+ * an INFERENCE calibrated from the TMU's 2.625 MHz clock; a P/4 relationship
+ * is not confirmed. The machine property wdt-pclk permits board-specific
+ * overrides.
  *
  * Copyright (C) 2026 Clarion QEMU contributors
  *
@@ -365,7 +367,7 @@ static void qy7_wdt_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property qy7_wdt_properties[] = {
-    DEFINE_PROP_UINT32("pclk-hz", ClarionQy7WdtState, pclk_hz, 24000000),
+    DEFINE_PROP_UINT32("pclk-hz", ClarionQy7WdtState, pclk_hz, 10542872),
     DEFINE_PROP_BOOL("enabled", ClarionQy7WdtState, enabled, true),
 };
 

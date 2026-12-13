@@ -352,10 +352,13 @@ launcher print `power cycle; restarting QEMU`. This is a watchdog reset, not
 the guest OFFP power-off path.
 
 The QY7 watchdog is mapped at `0xFFCC0000` and uses `QEMU_CLOCK_VIRTUAL`.
-Its default `wdt-pclk` is a provisional 24 MHz value, based on the documented
-EXTAL frequency because the QY7 watchdog Pck has not been measured. With the
-guest's observed watchdog settings this gives an estimated 4.38-second
-timeout; the guest feeds it at about 3-second intervals.
+Its default `wdt-pclk` is 10,542,872 Hz, the mean of four hardware marker
+samples calibrated against the 2.625 MHz TMU clock (absolute rate is an
+INFERENCE). The measured WDT/TMU ratio is 4.01633 (PROVEN); a P/4
+relationship is not confirmed. With the observed `WDTST=0x191`
+and `WTBST=0`, the model's counter formula gives an approximately 10.0-second
+timeout, above the approximately 3.001-second WinCE feed interval. The
+hardware samples and calculations are recorded in T311's evidence report.
 
 In T290, five-second host-debugger stops with `wdt=on` caused a watchdog
 power-cycle in 3/3 runs with the wrapper's `-icount shift=2` (the default

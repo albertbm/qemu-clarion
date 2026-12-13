@@ -62,14 +62,11 @@
  */
 #define QY7_TMU_CLOCK 42000000
 /*
- * QY-7201N-A Hardware Manual p. 41 documents EXTAL = 24 MHz, but not the
- * QY7 WDT Pck. Use EXTAL as an explicit provisional proxy. With WDTST=0x191
- * and WTBST=0, the SH7785 formula gives about 4.38 s at 24 MHz; the inferred
- * 42.1 MHz P-clock would give about 2.51 s, shorter than the measured WinCE
- * feed interval of about 3.001 s. The SH77722 timer needs the step 7b marker
- * measurement before its exact clock can be claimed.
+ * Four hardware marker samples measured a mean WDT/TMU ratio of 4.01633
+ * (PROVEN). The 10,542,872 Hz absolute rate is an INFERENCE calibrated from
+ * the TMU's 2.625 MHz clock; a P/4 relationship is not confirmed.
  */
-#define QY7_WDT_PCLK 24000000
+#define QY7_WDT_PCLK 10542872
 #define QY7_SCIF_BASE 0xffe46000
 /*
  * serial_scif.dll keeps a table of eight SCIF channels at 0xffe40000 +
@@ -1352,8 +1349,8 @@ static void qy7_machine_class_init(ObjectClass *oc, const void *data)
         oc, "wdt-pclk", offsetof(QY7MachineState, wdt_pclk_hz),
         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "wdt-pclk",
-        "Provisional WDT Pck in Hz (default 24000000, using documented "
-        "24 MHz EXTAL as a proxy; QY7 WDT Pck is not measured)");
+        "QY7 WDT Pck in Hz (default 10542872; inferred from four hardware "
+        "marker samples calibrated against the 2.625 MHz TMU clock)");
     object_class_property_add_bool_ptr(
         oc, "wdt", offsetof(QY7MachineState, wdt_enabled),
         OBJ_PROP_FLAG_READWRITE);
