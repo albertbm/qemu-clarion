@@ -197,6 +197,7 @@ struct ClarionDuState {
     bool tracking_ready;
     GPtrArray *logged_regions;
     MemoryRegionSection plane_section[DU_NUM_PLANES];
+    bool *verify_pending;
     bool verify_reported;
     int64_t verify_last_ms;
 };
@@ -709,7 +710,7 @@ static void du_render_frame(ClarionDuState *s, uint32_t *fb, int w, int h,
 
 static void du_verify_frame(ClarionDuState *s, DisplaySurface *surface,
                             int w, int h, uint32_t bg, const int *order,
-                            int nplanes)
+                            int nplanes, const bool *dirty)
 {
     g_autofree uint32_t *full = g_new(uint32_t, (size_t)w * h);
     size_t pixels = 0;
@@ -720,6 +721,7 @@ static void du_verify_frame(ClarionDuState *s, DisplaySurface *surface,
     for (int y = 0; y < h; y++) {
         const uint32_t *row = (const uint32_t *)(surface_data(surface) +
                               (size_t)y * surface_stride(surface));
+        size_t row_pixels = 0;
 
         for (int x = 0; x < w; x++) {
             uint32_t c = full[(size_t)y * w + x];
@@ -727,12 +729,17 @@ static void du_verify_frame(ClarionDuState *s, DisplaySurface *surface,
                                               (c >> 8) & 0xff, c & 0xff);
 
             if (row[x] != expected) {
-                pixels++;
-                if (first_row < 0) {
-                    first_row = y;
-                }
+                row_pixels++;
             }
         }
+        /* Confirm only persistent mismatches on rows not redrawn now. */
+        if (row_pixels && s->verify_pending[y] && !dirty[y]) {
+            pixels += row_pixels;
+            if (first_row < 0) {
+                first_row = y;
+            }
+        }
+        s->verify_pending[y] = row_pixels != 0;
     }
     now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     if (pixels && (!s->verify_reported || now - s->verify_last_ms >= 1000)) {
@@ -769,6 +776,7 @@ static bool clarion_du_gfx_update(void *opaque)
         surface = qemu_console_surface(s->con);
         s->cols = w;
         s->rows = h;
+        s->verify_pending = g_renew(bool, s->verify_pending, h);
         s->invalidate = true;
     }
     if (surface_bits_per_pixel(surface) != 32) {
@@ -849,8 +857,11 @@ static bool clarion_du_gfx_update(void *opaque)
             }
         }
     }
+    if (s->invalidate) {
+        memset(s->verify_pending, 0, h * sizeof(*s->verify_pending));
+    }
     if (s->dirty_verify) {
-        du_verify_frame(s, surface, w, h, bg, order, nplanes);
+        du_verify_frame(s, surface, w, h, bg, order, nplanes, dirty);
     }
     /* Notify only contiguous bands of rows that were actually rendered. */
     for (int y = 0; y < h; ) {
@@ -1064,6 +1075,9 @@ static void clarion_du_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
 
+    if (s->reg[addr / 4] != (uint32_t)val) {
+        s->invalidate = true;
+    }
     s->reg[addr / 4] = val;
 
     /* All registers affecting channel 0 frame timing. */
@@ -1080,8 +1094,6 @@ static void clarion_du_write(void *opaque, hwaddr addr, uint64_t val,
         qemu_log_mask(LOG_UNIMP, "clarion-du: channel 1 (DU1) enabled; "
                       "only DPAD0 is displayed\n");
     }
-
-    s->invalidate = true;
 }
 
 static const MemoryRegionOps clarion_du_ops = {
@@ -1199,6 +1211,7 @@ static void clarion_du_unrealize(DeviceState *dev)
         memory_region_unref(mr);
     }
     g_clear_pointer(&s->logged_regions, g_ptr_array_unref);
+    g_clear_pointer(&s->verify_pending, g_free);
 }
 
 static const Property clarion_du_props[] = {

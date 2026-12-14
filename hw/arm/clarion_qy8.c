@@ -3904,7 +3904,6 @@ static void qy8_machine_instance_init(Object *obj)
 static void qy8_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
-
     static const char * const valid_cpu_types[] = {
         ARM_CPU_TYPE_NAME("cortex-a9"),
         NULL
