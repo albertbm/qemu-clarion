@@ -139,6 +139,8 @@ typedef struct QY7MachineState {
     unsigned mcan_key_stage;
     ClarionRcan *rcan;
     uint32_t du_dotclk;
+    bool du_dirty_tracking;
+    bool du_dirty_verify;
     uint32_t du_panel_width;
     uint32_t du_panel_height;
     bool tmu_slew_lost_ticks;
@@ -307,6 +309,7 @@ static void qy7_machine_instance_init(Object *obj)
      * measured board value. Zero disables frame ticks.
      */
     s->du_dotclk = 33333333;
+    s->du_dirty_tracking = true;
     s->du_panel_width = 800;
     s->du_panel_height = 480;
     object_property_add_uint32_ptr(obj, "du-panel-width",
@@ -1097,6 +1100,8 @@ static void qy7_init(MachineState *machine)
     clarion_sh4_core_init(cpu, sysmem);
     du = qdev_new(TYPE_CLARION_DU);
     qdev_prop_set_uint32(du, "dotclk", qmachine->du_dotclk);
+    qdev_prop_set_bit(du, "dirty-tracking", qmachine->du_dirty_tracking);
+    qdev_prop_set_bit(du, "dirty-verify", qmachine->du_dirty_verify);
     qdev_prop_set_uint32(du, "panel-width", qmachine->du_panel_width);
     qdev_prop_set_uint32(du, "panel-height", qmachine->du_panel_height);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(du), &error_fatal);
@@ -1346,6 +1351,17 @@ static void qy7_machine_init(MachineClass *mc)
 static void qy7_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-tracking", offsetof(QY7MachineState, du_dirty_tracking),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-tracking",
+        "Track DU framebuffer RAM changes (default on)");
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-verify", offsetof(QY7MachineState, du_dirty_verify),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-verify",
+        "Compare DU incremental output against a full frame (default off)");
 
     qy7_machine_init(mc);
     object_class_property_add_uint8_ptr(

@@ -1929,6 +1929,8 @@ struct Qy8MachineState {
     uint8_t dipsw;              /* boot mode, machine property */
     uint32_t du_spi;            /* DU GIC line, machine property */
     uint32_t du_dotclk;         /* DU dot clock in Hz; 0 = no clock */
+    bool du_dirty_tracking;
+    bool du_dirty_verify;
     bool micom_on;              /* built-in board MCU on SCIF4 */
     bool dispmicom_on;          /* built-in panel MCU on SCIF1 */
     bool gps_on;
@@ -2856,6 +2858,8 @@ static void qy8_init(MachineState *machine)
     s->du = qdev_new(TYPE_CLARION_DU);
     qdev_set_id(s->du, g_strdup("qy8-du"), &error_fatal);
     qdev_prop_set_uint32(s->du, "dotclk", s->du_dotclk);
+    qdev_prop_set_bit(s->du, "dirty-tracking", s->du_dirty_tracking);
+    qdev_prop_set_bit(s->du, "dirty-verify", s->du_dirty_verify);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->du), &error_fatal);
     if (s->tma460 && qy8_has_tma616(s)) {
         clarion_tma616_bind_pointer_input(s->tma460, "qy8-du", &error_fatal);
@@ -3744,6 +3748,7 @@ static void qy8_machine_instance_init(Object *obj)
      * without extra machine options. Zero disables frame ticks.
      */
     s->du_dotclk = 33333333;
+    s->du_dirty_tracking = true;
     object_property_add_uint32_ptr(obj, "du-dotclk", &s->du_dotclk,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "du-dotclk",
@@ -3899,10 +3904,22 @@ static void qy8_machine_instance_init(Object *obj)
 static void qy8_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
     static const char * const valid_cpu_types[] = {
         ARM_CPU_TYPE_NAME("cortex-a9"),
         NULL
     };
+
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-tracking", offsetof(Qy8MachineState, du_dirty_tracking),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-tracking",
+        "Track DU framebuffer RAM changes (default on)");
+    object_class_property_add_bool_ptr(
+        oc, "du-dirty-verify", offsetof(Qy8MachineState, du_dirty_verify),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "du-dirty-verify",
+        "Compare DU incremental output against a full frame (default off)");
 
     mc->desc = "Clarion QY8XXX head unit (Renesas R8A7778, WinCE)";
     mc->init = qy8_init;

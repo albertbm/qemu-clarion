@@ -192,6 +192,13 @@ struct ClarionDuState {
     bool warned_bpp;
     bool warned_du_semantics;
     bool blend;
+    bool dirty_tracking;
+    bool dirty_verify;
+    bool tracking_ready;
+    GPtrArray *logged_regions;
+    MemoryRegionSection plane_section[DU_NUM_PLANES];
+    bool verify_reported;
+    int64_t verify_last_ms;
 };
 
 static inline uint32_t du_rd(ClarionDuState *s, hwaddr off)
@@ -382,7 +389,8 @@ static int du_plane_list(ClarionDuState *s, int sp, int *order)
 
 /* Draw one plane over an already rendered frame row. */
 static void du_draw_plane(ClarionDuState *s, int plane,
-                          uint32_t *fb, int cols, int rows)
+                          uint32_t *fb, int cols, int rows,
+                          const bool *dirty)
 {
     hwaddr pb = plane * PLANE_OFF;
     int bpp;
@@ -442,7 +450,7 @@ static void du_draw_plane(ClarionDuState *s, int plane,
         hwaddr src;
         uint32_t *dst;
 
-        if (dy < 0 || dy >= rows) {
+        if (dy < 0 || dy >= rows || (dirty && !dirty[dy])) {
             continue;
         }
         /*
@@ -507,6 +515,235 @@ static void du_draw_plane(ClarionDuState *s, int plane,
     }
 }
 
+/* A plane range describes exactly the scanlines read by du_draw_plane(). */
+typedef struct DuPlaneRange {
+    MemoryRegion *mr;
+    hwaddr offset;
+    hwaddr stride;
+    hwaddr bytes;
+    int first;
+    int end;
+    int group;
+} DuPlaneRange;
+
+typedef struct DuDirtyGroup {
+    MemoryRegion *mr;
+    hwaddr start;
+    hwaddr end;
+    DirtyBitmapSnapshot *snapshot;
+} DuDirtyGroup;
+
+/* Keep logging enabled across buffer switches and device resets. */
+static void du_log_region(ClarionDuState *s, MemoryRegion *mr)
+{
+    for (guint i = 0; i < s->logged_regions->len; i++) {
+        if (g_ptr_array_index(s->logged_regions, i) == mr) {
+            return;
+        }
+    }
+    memory_region_ref(mr);
+    g_ptr_array_add(s->logged_regions, mr);
+    memory_region_set_log(mr, true, DIRTY_MEMORY_VGA);
+    s->invalidate = true;
+}
+
+static bool du_plane_range(ClarionDuState *s, int plane, int rows,
+                           DuPlaneRange *range)
+{
+    hwaddr pb = plane * PLANE_OFF;
+    uint32_t dsa = du_rd(s, pb + PnDSA0R) & PnDSA_MASK;
+    uint32_t mwr = du_rd(s, pb + PnMWR);
+    int dsx = du_rd(s, pb + PnDSXR);
+    int dsy = du_rd(s, pb + PnDSYR);
+    int dpy = du_rd(s, pb + PnDPYR);
+    int spx = du_rd(s, pb + PnSPXR);
+    int spy = du_rd(s, pb + PnSPYR);
+    int bpp;
+    int64_t first, end, source_last;
+    hwaddr base, length, last;
+    MemoryRegionSection section;
+    MemoryRegionSection *old = &s->plane_section[plane - 1];
+
+    if (du_plane_format(s, plane, &bpp) == DU_FMT_UNSUPPORTED) {
+        return false;
+    }
+    if (!dsa || dsx <= 0 || dsy <= 0 || !mwr) {
+        return true;
+    }
+    first = MAX((int64_t)0, -(int64_t)dpy);
+    end = MIN((int64_t)dsy, (int64_t)rows - dpy);
+    if (first >= end) {
+        return true;
+    }
+
+    /* Fall back rather than track wrapped or overflowing source addresses. */
+    source_last = (int64_t)spy + end - 1;
+    if (spx < 0 || (int64_t)spy + first < 0 || source_last > INT_MAX) {
+        return false;
+    }
+    range->stride = (hwaddr)mwr * bpp;
+    range->bytes = (hwaddr)dsx * bpp;
+    base = (hwaddr)dsa + (hwaddr)spx * bpp;
+    if ((uint64_t)source_last >
+        (UINT64_MAX - base - range->bytes) / range->stride) {
+        return false;
+    }
+    base += ((int64_t)spy + first) * range->stride;
+    last = (end - first - 1) * range->stride;
+    length = last + range->bytes;
+
+    /*
+     * Include the whole read, even horizontally clipped pixels. Re-resolve
+     * the section to notice memory topology changes without toggling logging.
+     */
+    section = memory_region_find(get_system_memory(), base, length);
+    if (!section.mr) {
+        return false;
+    }
+    if (!memory_region_is_ram(section.mr) ||
+        int128_lt(section.size, int128_make64(length))) {
+        memory_region_unref(section.mr);
+        return false;
+    }
+    if (old->mr != section.mr ||
+        old->offset_within_region != section.offset_within_region ||
+        !int128_eq(old->size, section.size)) {
+        s->invalidate = true;
+    }
+    if (old->mr) {
+        memory_region_unref(old->mr);
+    }
+    *old = section;
+    du_log_region(s, section.mr);
+    range->mr = section.mr;
+    range->offset = section.offset_within_region;
+    range->first = dpy + first;
+    range->end = dpy + end;
+    return true;
+}
+
+static bool du_dirty_rows(ClarionDuState *s, const int *order, int nplanes,
+                          int rows, bool *dirty)
+{
+    DuPlaneRange ranges[DU_NUM_PLANES] = { 0 };
+    DuDirtyGroup groups[DU_NUM_PLANES] = { 0 };
+    int ngroups = 0;
+
+    /* Resolve every plane before clearing any dirty bits. */
+    for (int i = 0; i < nplanes; i++) {
+        DuPlaneRange *r = &ranges[i];
+        hwaddr end;
+        int g;
+
+        if (!du_plane_range(s, order[i], rows, r)) {
+            return false;
+        }
+        if (!r->mr) {
+            continue;
+        }
+        end = r->offset + (r->end - r->first - 1) * r->stride + r->bytes;
+        for (g = 0; g < ngroups; g++) {
+            if (groups[g].mr == r->mr) {
+                break;
+            }
+        }
+        if (g == ngroups) {
+            groups[g].mr = r->mr;
+            groups[g].start = r->offset;
+            groups[g].end = end;
+            ngroups++;
+        } else {
+            groups[g].start = MIN(groups[g].start, r->offset);
+            groups[g].end = MAX(groups[g].end, end);
+        }
+        r->group = g;
+    }
+
+    /* One snapshot per RAM region, including overlapping plane ranges. */
+    for (int g = 0; g < ngroups; g++) {
+        DuDirtyGroup *group = &groups[g];
+
+        group->snapshot = memory_region_snapshot_and_clear_dirty(
+            group->mr, group->start, group->end - group->start,
+            DIRTY_MEMORY_VGA);
+    }
+    for (int i = 0; i < nplanes; i++) {
+        DuPlaneRange *r = &ranges[i];
+        DuDirtyGroup *group;
+
+        if (!r->mr) {
+            continue;
+        }
+        group = &groups[r->group];
+        for (int y = r->first; y < r->end; y++) {
+            hwaddr addr = r->offset + (y - r->first) * r->stride;
+
+            if (memory_region_snapshot_get_dirty(r->mr, group->snapshot,
+                                                 addr, r->bytes)) {
+                dirty[y] = true;
+            }
+        }
+    }
+    for (int g = 0; g < ngroups; g++) {
+        g_free(groups[g].snapshot);
+    }
+    return true;
+}
+
+static void du_render_frame(ClarionDuState *s, uint32_t *fb, int w, int h,
+                            uint32_t bg, const int *order, int nplanes,
+                            const bool *dirty)
+{
+    for (int y = 0; y < h; y++) {
+        if (dirty && !dirty[y]) {
+            continue;
+        }
+        for (int x = 0; x < w; x++) {
+            fb[(size_t)y * w + x] = bg;
+        }
+    }
+    for (int i = 0; i < nplanes; i++) {
+        du_draw_plane(s, order[i], fb, w, h, dirty);
+    }
+}
+
+static void du_verify_frame(ClarionDuState *s, DisplaySurface *surface,
+                            int w, int h, uint32_t bg, const int *order,
+                            int nplanes)
+{
+    g_autofree uint32_t *full = g_new(uint32_t, (size_t)w * h);
+    size_t pixels = 0;
+    int first_row = -1;
+    int64_t now;
+
+    du_render_frame(s, full, w, h, bg, order, nplanes, NULL);
+    for (int y = 0; y < h; y++) {
+        const uint32_t *row = (const uint32_t *)(surface_data(surface) +
+                              (size_t)y * surface_stride(surface));
+
+        for (int x = 0; x < w; x++) {
+            uint32_t c = full[(size_t)y * w + x];
+            uint32_t expected = rgb_to_pixel32((c >> 16) & 0xff,
+                                              (c >> 8) & 0xff, c & 0xff);
+
+            if (row[x] != expected) {
+                pixels++;
+                if (first_row < 0) {
+                    first_row = y;
+                }
+            }
+        }
+    }
+    now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    if (pixels && (!s->verify_reported || now - s->verify_last_ms >= 1000)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "clarion-du: dirty-verify mismatch pixels=%zu "
+                      "first-row=%d\n", pixels, first_row);
+        s->verify_last_ms = now;
+        s->verify_reported = true;
+    }
+}
+
 /* --- output to the display window ------------------------------------- */
 
 static bool clarion_du_gfx_update(void *opaque)
@@ -518,6 +755,10 @@ static bool clarion_du_gfx_update(void *opaque)
     uint32_t dorcr, bg;
     g_autofree uint32_t *fb = NULL;
     uint8_t *dest;
+    g_autofree bool *dirty = NULL;
+    bool changed = false;
+    bool full;
+    bool tracked;
 
     /* Nothing to display until the bootloader sets timing registers. */
     if (!du_geometry(s, 0, &w, &h)) {
@@ -576,31 +817,55 @@ static bool clarion_du_gfx_update(void *opaque)
         nplanes = du_plane_list(s, sp, order);
     }
 
-    /* Without planes, the frame is constant; redraw only when it changes. */
+    dirty = g_new0(bool, h);
+    tracked = s->dirty_tracking &&
+              du_dirty_rows(s, order, nplanes, h, dirty);
+    full = !tracked || !s->tracking_ready || s->invalidate;
+    s->tracking_ready = tracked;
+    /* Preserve the constant-output shortcut of the full rendering path. */
     if (!nplanes && !s->invalidate) {
-        return true;
+        full = false;
     }
-
-    fb = g_new(uint32_t, (size_t)w * h);
-    for (size_t i = 0; i < (size_t)w * h; i++) {
-        fb[i] = bg;
-    }
-    for (int i = 0; i < nplanes; i++) {
-        du_draw_plane(s, order[i], fb, w, h);
-    }
-
-    dest = surface_data(surface);
     for (int y = 0; y < h; y++) {
-        uint32_t *row = (uint32_t *)(dest + (size_t)y * surface_stride(surface));
+        dirty[y] |= full;
+        changed |= dirty[y];
+    }
+    if (changed) {
+        fb = g_new(uint32_t, (size_t)w * h);
+        du_render_frame(s, fb, w, h, bg, order, nplanes, dirty);
+        dest = surface_data(surface);
+        for (int y = 0; y < h; y++) {
+            uint32_t *row;
 
-        for (int x = 0; x < w; x++) {
-            uint32_t c = fb[(size_t)y * w + x];
+            if (!dirty[y]) {
+                continue;
+            }
+            row = (uint32_t *)(dest + (size_t)y * surface_stride(surface));
+            for (int x = 0; x < w; x++) {
+                uint32_t c = fb[(size_t)y * w + x];
 
-            row[x] = rgb_to_pixel32((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+                row[x] = rgb_to_pixel32((c >> 16) & 0xff,
+                                       (c >> 8) & 0xff, c & 0xff);
+            }
         }
     }
+    if (s->dirty_verify) {
+        du_verify_frame(s, surface, w, h, bg, order, nplanes);
+    }
+    /* Notify only contiguous bands of rows that were actually rendered. */
+    for (int y = 0; y < h; ) {
+        int first;
 
-    qemu_console_update(s->con, 0, 0, w, h);
+        if (!dirty[y]) {
+            y++;
+            continue;
+        }
+        first = y++;
+        while (y < h && dirty[y]) {
+            y++;
+        }
+        qemu_console_update(s->con, 0, first, w, y - first);
+    }
     s->invalidate = false;
     return true;
 }
@@ -905,6 +1170,7 @@ static void clarion_du_realize(DeviceState *dev, Error **errp)
 {
     ClarionDuState *s = CLARION_DU(dev);
 
+    s->logged_regions = g_ptr_array_new();
     s->reg = g_malloc0(CLARION_DU_SIZE);
     memory_region_init_io(&s->iomem, OBJECT(dev), &clarion_du_ops, s,
                           "clarion-du", CLARION_DU_SIZE);
@@ -915,7 +1181,29 @@ static void clarion_du_realize(DeviceState *dev, Error **errp)
     s->con = qemu_graphic_console_create(dev, 0, &clarion_du_gfx_ops, s);
 }
 
+static void clarion_du_unrealize(DeviceState *dev)
+{
+    ClarionDuState *s = CLARION_DU(dev);
+
+    for (int i = 0; i < DU_NUM_PLANES; i++) {
+        if (s->plane_section[i].mr) {
+            memory_region_unref(s->plane_section[i].mr);
+            s->plane_section[i].mr = NULL;
+        }
+    }
+    /* Balance each enable only at teardown, never on a buffer switch. */
+    for (guint i = 0; i < s->logged_regions->len; i++) {
+        MemoryRegion *mr = g_ptr_array_index(s->logged_regions, i);
+
+        memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
+        memory_region_unref(mr);
+    }
+    g_clear_pointer(&s->logged_regions, g_ptr_array_unref);
+}
+
 static const Property clarion_du_props[] = {
+    DEFINE_PROP_BOOL("dirty-tracking", ClarionDuState, dirty_tracking, true),
+    DEFINE_PROP_BOOL("dirty-verify", ClarionDuState, dirty_verify, false),
     /* Diagnostic renderer switch; Linux v6.6 field semantics are not QY8 verified. */
     DEFINE_PROP_BOOL("blend", ClarionDuState, blend, true),
     /*
@@ -946,6 +1234,7 @@ static void clarion_du_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = clarion_du_realize;
+    dc->unrealize = clarion_du_unrealize;
     dc->desc = "Renesas R-Car Display Unit (Gen1)";
     device_class_set_props(dc, clarion_du_props);
     rc->phases.hold = clarion_du_reset_hold;
