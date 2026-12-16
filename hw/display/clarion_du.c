@@ -182,6 +182,7 @@ struct ClarionDuState {
     uint32_t dotclk;            /* dot clock in Hz (property) */
     uint32_t panel_width;
     uint32_t panel_height;
+    bool qy7_power_on_pattern;
 
     /* avoid repeating identical warnings in the log */
     bool warned_chan1;
@@ -828,11 +829,69 @@ static const MemoryRegionOps clarion_du_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * Two cold-entry loader snapshots on QY7201NE hardware differed at these
+ * DU0 offsets. Treat the differing values as undefined at power-on and
+ * use the first snapshot as a repeatable pattern. Matching offsets keep
+ * the model's default reset values.
+ */
+static const struct {
+    uint32_t offset;
+    uint32_t value;
+} qy7_power_on_regs[] = {
+    { 0x0048, 0x00000072 }, /* VDSR */
+    { 0x004c, 0x000001fa }, /* VDER */
+    { 0x0054, 0x000001b3 }, /* HSWR */
+    { 0x005c, 0x00000101 }, /* VSPR */
+    { 0x0064, 0x00000324 }, /* SPWR */
+    { 0x0090, 0x002ca080 }, /* DOOR */
+    { 0x0094, 0x00981404 }, /* CDER */
+    { 0x0098, 0x0090e000 }, /* BPOR */
+    { 0x0104, 0x00001c60 }, /* P1MWR */
+    { 0x0108, 0x00003142 }, /* P1ALPHAR */
+    { 0x0110, 0x0000044d }, /* P1DSXR */
+    { 0x0114, 0x00000268 }, /* P1DSYR */
+    { 0x0118, 0x000006e1 }, /* P1DPXR */
+    { 0x011c, 0x000003b1 }, /* P1DPYR */
+    { 0x0120, 0x0f2615b0 }, /* P1DSA0R */
+    { 0x0124, 0x0c296100 }, /* P1DSA1R */
+    { 0x0128, 0x045355b0 }, /* P1DSA2R */
+    { 0x0130, 0x00000013 }, /* P1SPXR */
+    { 0x0138, 0x00001000 }, /* P1WASPR */
+    { 0x013c, 0x00000219 }, /* P1WAMWR */
+    { 0x0204, 0x00000090 }, /* P2MWR */
+    { 0x0208, 0x000034e9 }, /* P2ALPHAR */
+    { 0x0214, 0x00000204 }, /* P2DSYR */
+    { 0x0224, 0x1118f640 }, /* P2DSA1R */
+    { 0x0228, 0x17820300 }, /* P2DSA2R */
+    { 0x0230, 0x00000a23 }, /* P2SPXR */
+    { 0x0234, 0x00002000 }, /* P2SPYR */
+    { 0x023c, 0x000000a0 }, /* P2WAMWR */
+    { 0x0308, 0x000037c5 }, /* P3ALPHAR */
+    { 0x0310, 0x00000123 }, /* P3DSXR */
+    { 0x031c, 0x00000006 }, /* P3DPYR */
+    { 0x0320, 0x131ab000 }, /* P3DSA0R */
+    { 0x0328, 0x095ede00 }, /* P3DSA2R */
+    { 0x0334, 0x00000320 }, /* P3SPYR */
+    { 0x0404, 0x00001180 }, /* P4MWR */
+    { 0x0410, 0x00000001 }, /* P4DSXR */
+    { 0x0418, 0x00000140 }, /* P4DPXR */
+    { 0x0424, 0x0484e530 }, /* P4DSA1R */
+    { 0x0428, 0x0b07ad10 }, /* P4DSA2R */
+    { 0x0430, 0x00000345 }, /* P4SPXR */
+};
+
 static void clarion_du_reset_hold(Object *obj, ResetType type)
 {
     ClarionDuState *s = CLARION_DU(obj);
 
     memset(s->reg, 0, CLARION_DU_SIZE);
+    if (type == RESET_TYPE_COLD && s->qy7_power_on_pattern) {
+        for (size_t i = 0; i < ARRAY_SIZE(qy7_power_on_regs); i++) {
+            s->reg[qy7_power_on_regs[i].offset / 4] =
+                qy7_power_on_regs[i].value;
+        }
+    }
     s->cols = 0;
     s->rows = 0;
     s->invalidate = true;
@@ -877,6 +936,8 @@ static const Property clarion_du_props[] = {
     DEFINE_PROP_UINT32("dotclk", ClarionDuState, dotclk, 0),
     DEFINE_PROP_UINT32("panel-width", ClarionDuState, panel_width, 0),
     DEFINE_PROP_UINT32("panel-height", ClarionDuState, panel_height, 0),
+    DEFINE_PROP_BOOL("qy7-power-on-pattern", ClarionDuState,
+                     qy7_power_on_pattern, false),
 };
 
 static void clarion_du_class_init(ObjectClass *klass, const void *data)

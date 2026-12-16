@@ -1329,12 +1329,18 @@ static void qy7_init(MachineState *machine)
 
 }
 
+static GlobalProperty qy7_compat_props[] = {
+    { TYPE_CLARION_DU, "qy7-power-on-pattern", "on" },
+};
+
 static void qy7_machine_init(MachineClass *mc)
 {
     mc->desc = "Clarion QY7 (Renesas SH77722 SH-NaviJ2)";
     mc->init = qy7_init;
     mc->default_cpu_type = TYPE_SH77722_CPU;
     mc->ignore_memory_transaction_failures = true;
+    compat_props_add(mc->compat_props, qy7_compat_props,
+                     G_N_ELEMENTS(qy7_compat_props));
 }
 
 static void qy7_machine_class_init(ObjectClass *oc, const void *data)
