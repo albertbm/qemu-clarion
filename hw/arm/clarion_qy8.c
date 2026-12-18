@@ -59,6 +59,7 @@
 #include "hw/sd/sd.h"
 #include "hw/net/renesas_can.h"
 #include "hw/i2c/clarion_rcar_i2c.h"
+#include "hw/i2c/clarion_i2c_stub.h"
 #include "hw/sd/renesas_sdhi.h"
 #include "hw/misc/unimp.h"
 #include "hw/char/clarion_scif.h"
@@ -1946,7 +1947,11 @@ struct Qy8MachineState {
     bool i2c4_recorder_on;      /* opt-in I2C4 transaction recorder */
     bool tma460_on;             /* opt-in bounded TMA460 model */
     bool tma460_synthetic_profile_on; /* opt-in synthetic profile */
-    bool i2c_empty_on;          /* opt-in: I2C0..I2C2 with empty buses */
+    bool i2c_on;                /* I2C0..I2C2 controllers and buses */
+    bool dsp_stub_on;           /* tuner DSP stub, I2C0 0x1c */
+    bool video_stub_on;         /* video decoder stub, I2C0 0x44 */
+    bool tuner_stub_on;         /* tuner stubs, I2C1 0x60 and 0x61 */
+    bool usb_stub_on;           /* USB-side chip stub, I2C2 0x10 */
     char *board;                /* property value: "auto", "g214" or "g218" */
     const Qy8BoardProperties *board_properties; /* resolved in qy8_init() */
     bool car_on;                /* built-in vehicle sub CPU on HSCIF0 */
@@ -2142,6 +2147,25 @@ static void qy8_resolve_board(Qy8MachineState *s, MachineState *machine)
                 s->board_properties->name,
                 strcmp(s->board, "auto") ? "set explicitly" : "auto",
                 s->board_properties->tma616 ? "TMA616" : "TMA460");
+}
+
+/* Chips the audio drivers poll; without an ACK they retry for minutes. */
+static void qy8_i2c_stubs(Qy8MachineState *s, I2CBus *bus[3])
+{
+    const struct { bool on; int ctl; uint8_t addr; } stub[] = {
+        { s->dsp_stub_on, 0, 0x1c },
+        { s->video_stub_on, 0, 0x44 },
+        { s->tuner_stub_on, 1, 0x60 },
+        { s->tuner_stub_on, 1, 0x61 },
+        { s->usb_stub_on, 2, 0x10 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(stub); i++) {
+        if (stub[i].on) {
+            i2c_slave_create_simple(bus[stub[i].ctl], TYPE_CLARION_I2C_STUB,
+                                    stub[i].addr);
+        }
+    }
 }
 
 static bool qy8_has_tma616(Qy8MachineState *s)
@@ -2572,26 +2596,28 @@ static void qy8_init(MachineState *machine)
     }
 
     /*
-     * --- I2C0..I2C2: same limited controller model, buses EMPTY ---
+     * --- I2C0..I2C2: same limited controller model as I2C4 ---
      *
-     * Diagnostic mode: without a model, clients (tuner library, Usb.exe) wait
-     * 3000 ms for an interrupt on every transaction. An empty bus immediately
-     * returns NACK (MNR), its truthful response. Devices exist on the real
-     * board, so this is a fast failure in place of a slow one and is disabled
-     * by default. GIC IDs from OEMInterruptHandler are 99, 110, 108
+     * Without them, clients (tuner library, Usb.exe) wait 3000 ms for an
+     * interrupt on every transaction. An address with no device NACKs (MNR)
+     * at once. GIC IDs from OEMInterruptHandler are 99, 110, 108
      * (SPI = ID - 32).
      */
-    if (s->i2c_empty_on) {
+    if (s->i2c_on) {
         static const struct { hwaddr base; int spi; } ctl[] = {
             { 0xffc70000, 67 }, { 0xffc71000, 78 }, { 0xffc72000, 76 },
         };
+        I2CBus *bus[ARRAY_SIZE(ctl)];
+
         for (int i = 0; i < ARRAY_SIZE(ctl); i++) {
             DeviceState *d = qdev_new(TYPE_CLARION_RCAR_I2C4);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(d), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, ctl[i].base);
             sysbus_connect_irq(SYS_BUS_DEVICE(d), 0,
                                qdev_get_gpio_in(s->gic, ctl[i].spi));
+            bus[i] = I2C_BUS(qdev_get_child_bus(d, "i2c"));
         }
+        qy8_i2c_stubs(s, bus);
     }
 
     /* --- I2C4: bounded model; other controllers stay unmodeled ------------ */
@@ -2653,6 +2679,8 @@ static void qy8_init(MachineState *machine)
      */
     if (s->micom_on) {
         s->micom = qdev_new(TYPE_CLARION_MICOM);
+        /* stable path /machine/board-micom for qom-set inject */
+        object_property_add_child(OBJECT(s), "board-micom", OBJECT(s->micom));
         qdev_realize_and_unref(s->micom, NULL, &error_fatal);
     }
 
@@ -3536,14 +3564,54 @@ static void qy8_i2c4_recorder_set(Object *obj, bool value, Error **errp)
     QY8_MACHINE(obj)->i2c4_recorder_on = value;
 }
 
-static bool qy8_i2c_empty_get(Object *obj, Error **errp)
+static bool qy8_i2c_get(Object *obj, Error **errp)
 {
-    return QY8_MACHINE(obj)->i2c_empty_on;
+    return QY8_MACHINE(obj)->i2c_on;
 }
 
-static void qy8_i2c_empty_set(Object *obj, bool value, Error **errp)
+static void qy8_i2c_set(Object *obj, bool value, Error **errp)
 {
-    QY8_MACHINE(obj)->i2c_empty_on = value;
+    QY8_MACHINE(obj)->i2c_on = value;
+}
+
+static bool qy8_dsp_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->dsp_stub_on;
+}
+
+static void qy8_dsp_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->dsp_stub_on = value;
+}
+
+static bool qy8_video_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->video_stub_on;
+}
+
+static void qy8_video_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->video_stub_on = value;
+}
+
+static bool qy8_tuner_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->tuner_stub_on;
+}
+
+static void qy8_tuner_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->tuner_stub_on = value;
+}
+
+static bool qy8_usb_stub_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->usb_stub_on;
+}
+
+static void qy8_usb_stub_set(Object *obj, bool value, Error **errp)
+{
+    QY8_MACHINE(obj)->usb_stub_on = value;
 }
 
 static bool qy8_tma460_get(Object *obj, Error **errp)
@@ -3861,12 +3929,36 @@ static void qy8_machine_instance_init(Object *obj)
     object_property_set_description(obj, "i2c4-recorder",
         "opt-in transaction recorder on I2C4 address 0x24");
 
-    s->i2c_empty_on = false;
-    object_property_add_bool(obj, "i2c-empty", qy8_i2c_empty_get,
-                             qy8_i2c_empty_set);
-    object_property_set_description(obj, "i2c-empty",
-        "opt-in diagnostic mode: I2C0..I2C2 with empty buses (NACK instead "
-        "of a 3-second timeout)");
+    s->i2c_on = true;
+    object_property_add_bool(obj, "i2c", qy8_i2c_get, qy8_i2c_set);
+    object_property_set_description(obj, "i2c",
+        "I2C0..I2C2 controllers and buses (on by default; off leaves them "
+        "unmodeled)");
+
+    s->dsp_stub_on = true;
+    object_property_add_bool(obj, "dsp-stub", qy8_dsp_stub_get,
+                             qy8_dsp_stub_set);
+    object_property_set_description(obj, "dsp-stub",
+        "Register-file stub for the tuner DSP, I2C0 0x1c (requires i2c=on)");
+
+    s->video_stub_on = true;
+    object_property_add_bool(obj, "video-stub", qy8_video_stub_get,
+                             qy8_video_stub_set);
+    object_property_set_description(obj, "video-stub",
+        "Register-file stub for the video decoder, I2C0 0x44 (requires i2c=on)");
+
+    s->tuner_stub_on = true;
+    object_property_add_bool(obj, "tuner-stub", qy8_tuner_stub_get,
+                             qy8_tuner_stub_set);
+    object_property_set_description(obj, "tuner-stub",
+        "Register-file stubs for the tuners, I2C1 0x60 and 0x61 "
+        "(requires i2c=on)");
+
+    s->usb_stub_on = true;
+    object_property_add_bool(obj, "usb-stub", qy8_usb_stub_get,
+                             qy8_usb_stub_set);
+    object_property_set_description(obj, "usb-stub",
+        "Register-file stub for the USB-side chip, I2C2 0x10 (requires i2c=on)");
 
     s->tma460_on = true;
     object_property_add_bool(obj, "tma460", qy8_tma460_get,
