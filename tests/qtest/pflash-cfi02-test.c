@@ -53,6 +53,8 @@ typedef struct {
 #define UNLOCK_BYPASS_RESET_CMD 0x00
 #define ERASE_SUSPEND_CMD 0xB0
 #define ERASE_RESUME_CMD SECTOR_ERASE_CMD
+#define WRITE_BUFFER_CMD 0x25
+#define WRITE_BUFFER_CONFIRM_CMD 0x29
 
 typedef struct {
     int bank_width;
@@ -613,6 +615,78 @@ static void test_cfi_in_autoselect(const void *opaque)
     qtest_quit(qtest);
 }
 
+/*
+ * Test that 0xF0 (or 0x40F0) in write-buffer word count or data cycles is
+ * written as data rather than resetting the chip, while the write-buffer abort
+ * reset sequence with 0xF0 still resets to read array mode.
+ */
+static void test_write_buffer_f0(const void *opaque)
+{
+    const FlashConfig *config = opaque;
+    QTestState *qtest;
+    qtest = qtest_initf("-M r2d"
+                        " -drive if=pflash,file=%s,format=raw,copy-on-read=on"
+                        " -global driver=cfi.pflash02,"
+                        "property=write-buffer-size,value=1024",
+                        image_path);
+    FlashConfig explicit_config = expand_config_defaults(config);
+    explicit_config.qtest = qtest;
+    const FlashConfig *c = &explicit_config;
+
+    sector_erase(c, 0);
+    qtest_clock_step_next(c->qtest); /* Step over the 50 us timeout. */
+    wait_for_completion(c, 0);
+
+    /* 1. Buffer write with 0x40F0 and 0x00F0 in data cycles (wcycle == 4). */
+    const uint16_t payload[] = { 0x1234, 0x40F0, 0x00F0, 0x5678 };
+    unlock(c);
+    flash_write(c, 0, replicate(c, WRITE_BUFFER_CMD));
+    flash_write(c, 0, ARRAY_SIZE(payload) - 1);
+    for (size_t i = 0; i < ARRAY_SIZE(payload); i++) {
+        flash_write(c, i * 2, payload[i]);
+    }
+    flash_write(c, 0, replicate(c, WRITE_BUFFER_CONFIRM_CMD));
+    wait_for_completion(c, 0);
+
+    for (size_t i = 0; i < ARRAY_SIZE(payload); i++) {
+        g_assert_cmphex(flash_read(c, i * 2), ==, payload[i]);
+    }
+
+    /* 2. Buffer write with 0xF0 as word count (wcycle == 3, 241 words). */
+    const uint64_t base = 0x400;
+    const size_t words = 0xF0 + 1;
+    unlock(c);
+    flash_write(c, base, replicate(c, WRITE_BUFFER_CMD));
+    flash_write(c, base, words - 1);
+    for (size_t i = 0; i < words; i++) {
+        uint16_t val = (i == 5) ? 0x40F0 : (uint16_t)(0xA000 + i);
+        flash_write(c, base + i * 2, val);
+    }
+    flash_write(c, base, replicate(c, WRITE_BUFFER_CONFIRM_CMD));
+    wait_for_completion(c, base);
+
+    g_assert_cmphex(flash_read(c, base), ==, 0xA000);
+    g_assert_cmphex(flash_read(c, base + 5 * 2), ==, 0x40F0);
+    g_assert_cmphex(flash_read(c, base + (words - 1) * 2), ==,
+                    (uint16_t)(0xA000 + words - 1));
+
+    /* 3. Write-buffer abort followed by abort reset sequence with 0xF0. */
+    unlock(c);
+    flash_write(c, 0x800, replicate(c, WRITE_BUFFER_CMD));
+    /* Word count exceeding write-buffer-size/width triggers abort (DQ1 = 1). */
+    flash_write(c, 0x800, 0x200);
+    g_assert_cmphex(flash_read(c, 0x800) & replicate(c, 0x02), ==,
+                    replicate(c, 0x02));
+
+    unlock(c);
+    flash_cmd(c, UNLOCK0_ADDR, RESET_CMD);
+    g_assert_cmphex(flash_read(c, 0), ==, 0x1234);
+    g_assert_cmphex(flash_read(c, 2), ==, 0x40F0);
+    g_assert_cmphex(flash_read(c, 0x800), ==, 0xFFFF);
+
+    qtest_quit(qtest);
+}
+
 static void cleanup(void *opaque)
 {
     unlink(image_path);
@@ -682,6 +756,8 @@ int main(int argc, char **argv)
 
     qtest_add_data_func("pflash-cfi02/cfi-in-autoselect", &configuration[0],
                         test_cfi_in_autoselect);
+    qtest_add_data_func("pflash-cfi02/write-buffer-f0", &configuration[0],
+                        test_write_buffer_f0);
     int result = g_test_run();
     cleanup(NULL);
     return result;
