@@ -57,6 +57,7 @@
 #include "hw/misc/clarion_qy8_car.h"
 #include "hw/dma/clarion_hpbdma.h"
 #include "hw/dma/clarion_lbdma.h"
+#include "hw/audio/clarion_hpbif.h"
 #include "hw/sd/sd.h"
 #include "hw/net/renesas_can.h"
 #include "hw/i2c/clarion_rcar_i2c.h"
@@ -1897,6 +1898,8 @@ struct Qy8MachineState {
     DeviceState *du;
     DeviceState *dmac;
     DeviceState *lbdma;      /* NOR read DMA @0xFF801000 */
+    uint32_t audio_rate;     /* nav voice rate override, 0 = from SRC3 */
+    uint32_t audio_buffer_ms;
     ClarionScif scif[QY8_NUM_SCIF];
     Qy8Hscif hscif0;
     DeviceState *micom;
@@ -2404,6 +2407,7 @@ static void qy8_init(MachineState *machine)
     Qy8MachineState *s = QY8_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     SysBusDevice *gicbusdev;
+    DeviceState *hpbif;
     char *fname;
     ssize_t sz;
     int i;
@@ -2693,6 +2697,22 @@ static void qy8_init(MachineState *machine)
                            qdev_get_gpio_in(s->gic,
                                             CLARION_HPBDMA_IRQ_BASE_SPI + i));
     }
+
+    /*
+     * HPBIF3 carries the navigation voice and paces HPB-DMAC channel 31.
+     * Without audiodev= it plays on QEMU's default audio backend.
+     */
+    hpbif = qdev_new(TYPE_CLARION_HPBIF);
+    if (machine->audiodev) {
+        qdev_prop_set_string(hpbif, "audiodev", machine->audiodev);
+    }
+    qdev_prop_set_uint32(hpbif, "rate", s->audio_rate);
+    qdev_prop_set_uint32(hpbif, "buffer-ms", s->audio_buffer_ms);
+    object_property_set_link(OBJECT(hpbif), "dmac", OBJECT(s->dmac),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(hpbif), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(hpbif), 0, CLARION_HPBIF3_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(hpbif), 1, CLARION_HPBIF3_SRC_IFSVR);
 
     /*
      * --- Board companion MCU (micom) on SCIF4 ---
@@ -3851,6 +3871,17 @@ static void qy8_machine_instance_init(Object *obj)
      * real board this matches grounding TEST_B1. The stock value on an
      * unmodified board is 7 (quiet boot).
      */
+    object_property_add_uint32_ptr(obj, "audio-rate", &s->audio_rate,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "audio-rate",
+        "navigation voice sample rate in Hz (default 0: from SRC3 setup)");
+    s->audio_buffer_ms = 150;
+    object_property_add_uint32_ptr(obj, "audio-buffer-ms",
+                                   &s->audio_buffer_ms,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "audio-buffer-ms",
+        "navigation voice queued before playback starts (default 150)");
+
     s->du_spi = QY8_DU_SPI;
     object_property_add_uint32_ptr(obj, "du-spi", &s->du_spi,
                                    OBJ_PROP_FLAG_READWRITE);
@@ -4058,6 +4089,8 @@ static void qy8_machine_class_init(ObjectClass *oc, const void *data)
         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "du-dirty-verify",
         "Compare DU incremental output against a full frame (default off)");
+
+    machine_add_audiodev_property(mc);
 
     mc->desc = "Clarion QY8XXX head unit (Renesas R8A7778, WinCE)";
     mc->init = qy8_init;

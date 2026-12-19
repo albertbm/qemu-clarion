@@ -61,3 +61,8 @@ virtio_snd_handle_event(void) "event queue callback called"
 virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
 virtio_snd_handle_tx_xfer(void) "tx queue callback called"
 virtio_snd_handle_rx_xfer(void) "rx queue callback called"
+
+# clarion_hpbif.c
+clarion_hpbif_rate(uint32_t rate, uint32_t ifsvr) "rate %u Hz, SRC3 IFSVR 0x%08x"
+clarion_hpbif_ring_full(unsigned frames) "ring full at %u frames, dropping"
+clarion_hpbif_ring_room(unsigned dropped) "ring has room again, %u frames dropped"

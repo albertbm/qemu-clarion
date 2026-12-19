@@ -47,6 +47,9 @@ config CS4231
 config ASC
     bool
 
+config CLARION_HPBIF
+    bool
+
 config VIRTIO_SND
     bool
     default y

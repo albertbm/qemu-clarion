@@ -56,6 +56,9 @@ the same command line is merged with the first.
 | `gps` | `on` | built-in u-blox GNSS receiver on SCIF2; `off` leaves SCIF2 on `-serial` index 3 |
 | `g2d` | `on` | modeled 2DG command-list drawing and synthetic completion; `off` leaves the block unmodelled |
 | `g2d-log` | unset | file that receives one JSON line per 2DG start (list address, first 256 words) |
+| `audiodev` | unset | `-audiodev` backend for the navigation voice (see below); unset uses QEMU's default backend |
+| `audio-rate` | `0` | voice sample rate in Hz; `0` takes it from the guest's SRC3 setup |
+| `audio-buffer-ms` | `150` | voice queued before playback starts; raise it if the voice breaks up |
 | `can-log` | unset | append CAN frames and mode/filter changes using guest virtual milliseconds |
 | `can-replay` | unset | file of periodic `period_ms ID#DATA` receive frames |
 | `can-rx` | write-only | inject one `ID#DATA` frame at runtime through QMP |
@@ -198,6 +201,42 @@ it on reads; an unwritten register reads `0x00`. They stand in for chips the
 audio drivers wait on, so the Audio screen, source switching and the
 engineering menu work without a tuner model. Turn one off to put a real
 model at its address.
+
+### Navigation voice
+
+The guidance voice plays on the host through QEMU's default audio backend,
+which on macOS is CoreAudio. `-audio none` silences it. To pick a backend,
+name it with `audiodev=ID`:
+
+```sh
+-audiodev coreaudio,id=snd0 -machine clarion-qy8,audiodev=snd0
+```
+
+An `-audiodev` that the machine property does not name is not used, and
+QEMU then has no default backend either: the machine warns and runs
+without sound. The same happens with `-nodefaults`.
+
+WinCE sends the voice as 16-bit stereo frames through HPB-DMAC channel 31
+to the HPBIF3 data port (`0xFFDA3000`), which feeds SRC3. That port takes
+frames at the input sample rate on the virtual clock, so each DMA block
+ends when it would on the board, with or without sound on the host. The
+frames then wait in a ring that the audio backend empties; playback starts
+once `audio-buffer-ms` (150 ms) is queued, which covers the jitter between
+the two clocks. The SRC, mixer, volume and SSI stages are not modelled, and
+the radio and other sources stay silent.
+
+The rate comes from the guest's SRC3 setup: `IFSVR / 2^22` times the output
+rate. The output rate is fixed at 44100 Hz in the model, because the audio
+clock is a board oscillator that no register describes; SRC2 is programmed
+for exactly 8000/44100, which is where the number comes from. The firmware
+writes `IFSVR = 0x200000`, so the voice plays at 22050 Hz. If it sounds too
+fast or too slow, set `audio-rate=HZ` to override.
+
+To check a run, write the audio to a file with
+`-audiodev wav,id=snd0,path=voice.wav` (quit QEMU cleanly so the header is
+finished) and log every DMA block with `-trace clarion_hpbdma_block`. Each
+line gives the channel, plane, source address, word count and an FNV-1a
+hash of the data, so a repeated block shows as a repeated hash.
 
 ### GNSS receiver
 
@@ -742,6 +781,8 @@ visible.
 | Guest accesses and model events logged with `LOG_GUEST_ERROR` | `-d guest_errors` |
 | Display-micom protocol stream | `-trace 'clarion_dispmicom_*'` |
 | Bytes to and from the audio I2C stubs | `-trace 'clarion_i2c_stub_*'` |
+| One line per finished HPB-DMAC block, with a data hash | `-trace clarion_hpbdma_block` |
+| Voice sample rate chosen by the HPBIF3 model | `-trace clarion_hpbif_rate` |
 
 Examples:
 
