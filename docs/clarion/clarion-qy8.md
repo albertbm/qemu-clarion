@@ -285,7 +285,13 @@ beginning with `#` are ignored:
 
 `can-rx` is write-only; set it with QMP after machine initialization. A frame
 with no configured receive mailbox is still recorded in `can-log` with
-`mailbox=-1` and is not delivered to the guest.
+`mailbox=-1`. Standard-ID frames (`<= 0x7ff`) from `can-rx`, `can-replay`,
+or `rx-seq` that match no receive mailbox are forwarded to the vehicle sub CPU
+when `car=on` and HSCIF0 has no chardev; frames are dropped while the sub-CPU
+link is not yet established or its transmit queue holds 32 or more frames
+(the car model itself stops queuing at 8). Above the link limit (~150 frames/s
+together with model frames), frames are dropped. TCU auto-reply frames
+(`source=tcu-auto-reply`) are never forwarded to the sub CPU.
 
 `rx-seq` schedules a one-shot sequence through the same receive path. Its
 semicolon-separated items are `DELAY_MS ID#DATA`; each delay is relative to
@@ -435,7 +441,13 @@ the range from `0x2de` (0.1 km), G218 from `0x5a9` (km).
 A registration with `'1'` in its third byte asks the sub CPU to watch the
 ID. `CAN.dll` starts such an ID as lost (`'4'`) and only a status message
 `64 <id> '3'` marks it as received; frames alone do not. The model sends
-that message once, ahead of the first frame after each registration.
+that message once, ahead of the first frame after each registration, for both
+its own IDs and externally injected IDs not in the model table.
+
+While frames for a model ID arrive externally (via `can-rx`, `can-replay`, or
+`rx-seq`), the model suppresses its own copy of that ID. It resumes sending
+its own data after three of that ID's own periods pass without an external
+frame.
 
 `car-mode`:
 

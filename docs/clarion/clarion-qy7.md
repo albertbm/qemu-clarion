@@ -252,7 +252,10 @@ blank lines and lines beginning with `#` are ignored:
 
 The RCAN mailbox mechanism and interrupt behavior are unchanged. An injected
 frame with no configured mailbox is logged with `mailbox=-1` before using the
-existing SCPU receive path.
+existing SCPU receive path. `can-replay` uses the same fallback when no RCAN
+mailbox accepts a frame, dropping the frame if the SCPU link is not yet
+established or its transmit queue holds 32 or more frames. Above the link
+limit (~150 frames/s total), frames are dropped.
 
 Dynamic QY7 replay confirmed that each tested subtype `36 86 60 xx yy`,
 `36 83 3B FF xx`, and `36 86 6A xx yy` reaches the `lcddrv` key queue,
