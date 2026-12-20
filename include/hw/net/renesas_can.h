@@ -27,4 +27,14 @@ typedef void (*RenesasCanRxFallbackFn)(void *opaque, uint16_t id,
 void renesas_can_set_rx_fallback(DeviceState *dev, RenesasCanRxFallbackFn fn,
                                  void *opaque);
 
+/* Called for every frame the guest transmits. */
+typedef void (*RenesasCanTxFn)(void *opaque, uint32_t id, const uint8_t *data,
+                               unsigned dlc);
+
+void renesas_can_set_tx_listener(DeviceState *dev, RenesasCanTxFn fn,
+                                 void *opaque);
+/* Deliver a standard-ID frame to the guest's matching receive mailbox. */
+void renesas_can_inject_frame(DeviceState *dev, uint32_t id,
+                              const uint8_t *data, unsigned dlc);
+
 #endif

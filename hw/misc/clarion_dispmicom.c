@@ -717,8 +717,9 @@ static bool disp_knob_key(ClarionDispMicomState *s, QemuInputEvent *evt)
 /*
  * Map host key events using s->chip->key_col (470-2754-05 vs panel=row|jpn).
  * Keys marked via_mcan on 470-2754-05 are forwarded through the machine's MCAN
- * path when can-key-input=on instead of a panel frame. Panel frames go through
- * disp_queue, which applies the chip profile's ACK policy.
+ * path when can-key-input=on instead of a panel frame; on the row/jpn panels
+ * only those without a panel code are (STATUS, ZERO EMISSION). Panel frames go
+ * through disp_queue, which applies the chip profile's ACK policy.
  */
 static void disp_key_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
@@ -726,6 +727,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     ClarionDispMicomState *s = CLARION_DISPMICOM(dev);
     const DispKeyMap *k = NULL;
     uint8_t data[2] = { CMD_PANEL_KEY, 0 };
+    bool mcan = false;
     uint32_t bit;
     unsigned int i;
     int code;
@@ -751,8 +753,14 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
         if (code == NO_CODE || (k->via_mcan && !s->can_key_input)) {
             return;
         }
+        mcan = k->via_mcan;
     } else {
         code = s->panel_jpn ? k->jpn : k->row;
+        if (code == NO_CODE && k->via_mcan && s->can_key_input) {
+            /* no panel code (STATUS, ZERO EMISSION): the MCAN switch panel */
+            code = k->code_470;
+            mcan = true;
+        }
         if (code == NO_CODE) {
             return;
         }
@@ -772,7 +780,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
         s->key_down_mask &= ~bit;
     }
 
-    if (s->chip->key_col == DISP_KEYS_470_2754_05 && k->via_mcan) {
+    if (mcan) {
         if (s->can_key) {
             s->can_key(s->can_key_opaque, code, evt->key.down);
         }

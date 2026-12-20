@@ -19,6 +19,7 @@
 #include "hw/misc/clarion_qy7_regs.h"
 #include "hw/misc/clarion_usbphy.h"
 #include "hw/misc/clarion_dispmicom.h"
+#include "hw/misc/clarion_mcan_panel.h"
 #include "hw/misc/clarion_micom.h"
 #include "hw/misc/clarion_scpu.h"
 #include "hw/misc/clarion_rcan.h"
@@ -131,12 +132,7 @@ typedef struct QY7MachineState {
     char *can_log_path;
     char *can_replay_path;
     DeviceState *scpu;
-    QEMUTimer *mcan_refresh;
-    QEMUTimer *mcan_key_timer;
-    bool mcan_keyboard_started;
-    uint8_t mcan_sequence;
-    uint8_t mcan_key_code;
-    unsigned mcan_key_stage;
+    ClarionMcanPanel *mcan_panel;
     ClarionRcan *rcan;
     uint32_t du_dotclk;
     bool du_dirty_tracking;
@@ -150,8 +146,8 @@ typedef struct QY7DispSink {
     ClarionScif *scif;
 } QY7DispSink;
 
-static void qy7_mcan_refresh(void *opaque);
-static void qy7_mcan_key_timer(void *opaque);
+static void qy7_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
+                            unsigned len);
 static char *qy7_gps_lat_get(Object *obj, Error **errp);
 static void qy7_gps_lat_set(Object *obj, const char *value, Error **errp);
 static char *qy7_gps_lon_get(Object *obj, Error **errp);
@@ -293,8 +289,8 @@ static void qy7_machine_instance_init(Object *obj)
     s->gps_status = 0x01;
     s->gps_lat = g_strdup("59.91");
     s->gps_lon = g_strdup("10.75");
-    s->mcan_refresh = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy7_mcan_refresh, s);
-    s->mcan_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy7_mcan_key_timer, s);
+    s->mcan_panel = clarion_mcan_panel_new(&clarion_mcan_panel_qy7,
+                                           qy7_mcan_inject, s);
     object_property_add_uint8_ptr(obj, "micom-generic-reply-subcode",
         &s->micom_generic_reply_subcode, OBJ_PROP_FLAG_READWRITE);
     object_property_add_bool(obj, "tcu", qy7_get_tcu, qy7_set_tcu);
@@ -657,112 +653,10 @@ static void qy7_inject_can(QY7MachineState *s, uint16_t id, const uint8_t *data,
     }
 }
 
-static void qy7_mcan_refresh(void *opaque)
+static void qy7_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
+                            unsigned len)
 {
-    QY7MachineState *s = opaque;
-    static const uint8_t frame[8] = { 0xf0, 0x00, 0x00, 0x01 };
-
-    if (!s->mcan_keyboard_started) {
-        return;
-    }
-    qy7_inject_can(s, 0x681, frame, sizeof(frame));
-    timer_mod(s->mcan_refresh,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 140 * 1000 * 1000);
-}
-
-static uint8_t qy7_mcan_next_sequence(QY7MachineState *s)
-{
-    s->mcan_sequence = (s->mcan_sequence + 0x10) & 0x70;
-    if (!s->mcan_sequence) {
-        s->mcan_sequence = 0x10;
-    }
-    return s->mcan_sequence;
-}
-
-#define MCAN_CODE_AUDIO_ONOFF 0xf0
-#define MCAN_FUNC_AUDIO_ONOFF 0x20
-
-static void qy7_mcan_key_timer(void *opaque)
-{
-    QY7MachineState *s = opaque;
-    static const uint8_t ack[8] = { 0xe0 };
-    static const uint8_t state[8] = { 0x03, 0x40, 0x00, 0x2c };
-    uint8_t frame[8] = { 0x04, 0, 0x40, 0x0d };
-
-    if (s->mcan_key_stage == 3) {
-        qy7_inject_can(s, 0x681, ack, sizeof(ack));
-        s->mcan_key_stage = 4;
-        timer_mod(s->mcan_key_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * 1000 * 1000);
-        return;
-    }
-    if (s->mcan_key_stage == 4) {
-        qy7_inject_can(s, 0x681, state, sizeof(state));
-        s->mcan_key_stage = 1;
-        timer_mod(s->mcan_key_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1600 * 1000 * 1000);
-        return;
-    }
-    if (s->mcan_key_stage == 1) {
-        frame[1] = qy7_mcan_next_sequence(s);
-        if (s->mcan_key_code == MCAN_CODE_AUDIO_ONOFF) {
-            frame[2] = MCAN_FUNC_AUDIO_ONOFF;
-            frame[4] = 0x00;
-            qy7_inject_can(s, 0x681, frame, sizeof(frame));
-            s->mcan_key_stage = 0;
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "clarion-qy7: MCAN audio on/off key code=%02x\n",
-                          s->mcan_key_code);
-            return;
-        }
-        frame[4] = s->mcan_key_code | 0x80;
-        qy7_inject_can(s, 0x681, frame, sizeof(frame));
-        s->mcan_key_stage = 2;
-        timer_mod(s->mcan_key_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 150 * 1000 * 1000);
-        return;
-    }
-    if (s->mcan_key_stage == 2) {
-        frame[1] = qy7_mcan_next_sequence(s);
-        frame[4] = s->mcan_key_code;
-        qy7_inject_can(s, 0x681, frame, sizeof(frame));
-        s->mcan_key_stage = 0;
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "clarion-qy7: MCAN panel key pair code=%02x\n",
-                      s->mcan_key_code);
-    }
-}
-
-static void qy7_mcan_key(void *opaque, uint8_t code, bool down)
-{
-    QY7MachineState *s = opaque;
-    static const uint8_t start[8] = { 0xf0, 0x00, 0x00, 0x01 };
-    int64_t delay_ms;
-
-    if (!down) {
-        return;
-    }
-    if (s->mcan_key_stage) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "clarion-qy7: MCAN panel key busy; ignored code=%02x\n",
-                      code);
-        return;
-    }
-    if (!s->mcan_keyboard_started) {
-        s->mcan_keyboard_started = true;
-        s->mcan_sequence = 0x40;
-        qy7_inject_can(s, 0x681, start, sizeof(start));
-        timer_mod(s->mcan_refresh,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 140 * 1000 * 1000);
-        delay_ms = 40;
-        s->mcan_key_stage = 3;
-    } else {
-        delay_ms = 200;
-        s->mcan_key_stage = 1;
-    }
-    s->mcan_key_code = code;
-    timer_mod(s->mcan_key_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ms * 1000 * 1000);
+    qy7_inject_can(opaque, id, data, len);
 }
 
 static bool qy7_parse_can_frame(const char *value, uint16_t *id,
@@ -1195,7 +1089,8 @@ static void qy7_init(MachineState *machine)
     scif3->dispmicom = dispmicom;
     scif3->dispmicom_tx = clarion_dispmicom_rx_byte;
     clarion_dispmicom_set_sink(dispmicom, qy7_dispmicom_sink, disp_sink);
-    clarion_dispmicom_set_can_key_sink(dispmicom, qy7_mcan_key, qmachine);
+    clarion_dispmicom_set_can_key_sink(dispmicom, clarion_mcan_panel_key,
+                                       qmachine->mcan_panel);
     /* SCIF7: the same polling routine, SCFSR at VA 0x2f0010. */
     scif7 = qy7_scif_with_alias(sysmem, QY7_SCIF7_BASE, "qy7.scif7", 7,
                                 clarion_qy7_int2_scif_irq(int2, 7));

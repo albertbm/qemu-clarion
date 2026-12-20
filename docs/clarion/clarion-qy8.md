@@ -100,6 +100,7 @@ the same command line is merged with the first.
 | `car-plugged` | `off` | charge cable connected; kept, but no frame carries it yet |
 | `car-charging` | `off` | charging; keeps IGN on while `car-ready=off` |
 | `car-mode` | `static` | `static`, `drive` or `charge` |
+| `car-timer1`..`car-timer4` | `unset` | VCM timers (1, 2 charge; 3, 4 climate): `HH:MM-HH:MM [on\|off] [days=DDDDDDD]` (`--:--` for an unset side) or `unset [days=DDDDDDD]`; see "VCM timers" |
 
 ### TCU modem model
 
@@ -433,7 +434,8 @@ the range from `0x2de` (0.1 km), G218 from `0x5a9` (km).
 | `0x280`, `0x355` | speed, km as the distance unit |
 | `0x5c5` | odometer |
 | `0x421`, `0x60d`, `0x50a` | gear, READY, ignition |
-| `0x54a`, `0x54b`, `0x5e3`, `0x625`, `0x481`, `0x5f9` | zeros |
+| `0x5f9` | the VCM timers and clock, see "VCM timers" |
+| `0x54a`, `0x54b`, `0x5e3`, `0x625`, `0x481` | zeros |
 | `0x286` (VDC), `0x5ea` (ADAS), `0x5c2`, `0x5ed`, `0x5f1` (AVM), `0x57a` (sonar) | zeros, so the CAN receive monitor sees every group |
 | `0x002` (STRG) | steering angle 0, sensor valid and calibrated (`b3` = `07`), counter and checksum in `b4` |
 | `0x180`, `0x1f9`, `0x551`, `0x580` (ECM), `0x284`, `0x285`, `0x354` (VDC), `0x5b0` (IDM) | zeros, the G214 groups |
@@ -448,6 +450,41 @@ While frames for a model ID arrive externally (via `can-rx`, `can-replay`, or
 `rx-seq`), the model suppresses its own copy of that ID. It resumes sending
 its own data after three of that ID's own periods pass without an external
 frame.
+
+#### VCM timers
+
+The charge and climate timer screens talk to the VCM with three IDs. The
+layouts are those of Vehicle.exe on the G214 (ELNI) builds; the G218 (ZE1)
+builds use the same ones.
+
+- `0x5fb` (head unit, cyclic, 6 bytes): the request. `b0` start hour `<<3`
+  | start minute / 10, `b1` timer `<<5` | end hour, `b2` end minute / 10
+  `<<5` | request code `<<2` | on `<<1` | flag, `b3`..`b4` seven 2-bit day
+  fields. `ff 1f e0 00 00 00` is idle. Hour 31 and minute 7 mean "unset".
+- `0x5fc` (head unit, cyclic, 7 bytes): the head unit's clock, `b0` hour
+  `<<3` | weekday (Sunday 1), `b1` second `<<2`, minute in `b1` bits 1..0
+  and `b2` bits 7..4. Hour 31, minute 63 or weekday 0 are invalid. Before
+  the first valid `0x5fc`, the VCM clock comes from `qemu_get_timedate()`;
+  afterwards it follows `0x5fc` and advances on `QEMU_CLOCK_VIRTUAL`.
+- `0x5f9` (VCM, 8 bytes): one timer per frame. `b0` start hour `<<3` |
+  start minute / 10, `b1` timer `<<5` | end hour, `b2` end minute / 10
+  `<<5` | status `<<2` | day 0, `b3` flag `<<7` | day 1 `<<5`, `b4` day 3
+  `<<6` | clock minute, `b5` clock hour `<<3` | weekday (0 none, Sunday 1),
+  `b6` day 4 `<<2`, `b7` day 5 `<<6` | day 6 `<<4` | on `<<3` | day 2.
+
+The head unit starts the cyclic frames with sub-CPU message `54` and
+changes their data with `55`; the model reads both, and `51`. With no
+request the model sends the four timers in turn. A request (`0x5fb` naming
+timer 1..4) is answered at once and from then on with that timer, with the
+status Vehicle.exe waits for: 0 for a read (code 0), 2 for the two write
+steps (codes 1, 2), 4 for the commit (code 4), which stores the written
+timer; code 3 drops it. Every new `0x5fb` and `0x5fc` is logged with
+`-d guest_errors`. `car-timerN` reads back and sets the stored timer:
+`HH:MM-HH:MM [on|off] [days=DDDDDDD]` (using `--:--` for an unset start or
+end, e.g. `00:10---:--` or `--:---06:50`) or `unset [days=DDDDDDD]` when
+neither side is set. Minutes must be multiples of 10 and each `D` is
+`0`..`3`; a trailing ` (being edited)` suffix is accepted for round-trip.
+Writing cancels any pending edit for that timer.
 
 `car-mode`:
 
@@ -545,6 +582,18 @@ picks the column (`row` for EUR and USA units, the default).
 | `=` / `-` | VOL knob | `0x35` | `0x35` |
 | `O` | POWER (VOL knob push) | bare `0x37` frame | bare `0x37` frame |
 | `B` | brightness (QY7 only) | — | — |
+| `T` | STATUS | MCAN `0x31` | MCAN `0x31` |
+| `Z` | ZERO EMISSION | MCAN `0x4c` | MCAN `0x4c` |
+
+STATUS and ZERO EMISSION have no panel code: they come from the MCAN switch
+panel (`hw/misc/clarion_mcan_panel.c`, shared with QY7) through the CAN model.
+The head unit polls the panel with `f0 23 0a 01 ff ff ff ff` every 500 ms,
+on `0x601` on G214 boards and `0x603` on G218; once the first key started
+it, the panel answers each poll with `f0 23 0a 02 00 00 00 00` on `0x681` /
+`0x683`. A key sends the QY7 sequence on that ID: `E0` and the type-2 setup
+on the first key, then the press/release pair `04 <seq> 40 0d <code|80>`,
+`04 <seq> 40 0d <code>`. Other frames the head unit sends to the panel are
+logged with `-d guest_errors`.
 
 Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 `key="CODE[,HOLD_MS]"` (hex matrix code, default hold 150 ms) or a raw frame

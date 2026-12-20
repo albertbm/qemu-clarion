@@ -316,7 +316,8 @@ Service menu: on the map, `M M M O O M` (MAP three times, POWER twice, MAP)
 opens the system diagnostic menu (self diagnosis, confirmation/adjustment),
 the documented way into Software Update on these units.
 
-The MCAN keyboard input property is enabled only on QY7. Its first host key
+The MCAN key sequence lives in `hw/misc/clarion_mcan_panel.c`; QY8 uses it
+for STATUS and ZERO EMISSION (see the QY8 reference). On QY7 the first host key
 starts the observed F-frame refresh and sends the observed `E0`/type-2 setup
 before the press/release pair. Later pairs advance the three-bit message number
 so both frames pass the session duplicate filter.

@@ -11,11 +11,18 @@
  * two families take the range from different frames (G214: 0x2de, G218:
  * 0x5a9). Both are built; a unit only gets the IDs it registered.
  *
+ * The VCM's charge and climate timers are modelled after what Vehicle.exe
+ * on the G214 (ELNI) builds expects: the head unit asks with 0x5fb (and
+ * sends its clock in 0x5fc), both as cyclic frames the sub CPU repeats, and
+ * the VCM answers each request with 0x5f9 for the timer asked about.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qemu/log.h"
 #include "qemu/timer.h"
+#include "system/rtc.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/misc/clarion_scpu.h"
@@ -42,6 +49,17 @@ static const char *const car_mode_names[] = { "static", "drive", "charge" };
 
 typedef struct CarFrame CarFrame;
 
+#define VCM_TIMERS      4       /* 1, 2: charge; 3, 4: climate */
+#define VCM_HOUR_UNSET  0x1f
+#define VCM_MIN_UNSET   7       /* minutes are sent in 10 minute steps */
+
+typedef struct VcmTimer {
+    uint8_t start_h, start_m10, end_h, end_m10;
+    uint8_t days[7];            /* 2 bits each, Vehicle.exe order */
+    bool on;                    /* 0x5fb b2 bit 1, 0x5f9 b7 bit 3 */
+    bool flag;                  /* 0x5fb b2 bit 0, 0x5f9 b3 bit 7 */
+} VcmTimer;
+
 struct ClarionQy8CarState {
     DeviceState parent_obj;
 
@@ -67,6 +85,19 @@ struct ClarionQy8CarState {
 
     bool in_valid, in_ign, in_rev;
     unsigned in_speed;
+
+    VcmTimer timer[VCM_TIMERS];     /* committed in the VCM */
+    VcmTimer edit[VCM_TIMERS];      /* being written by the head unit */
+    bool editing[VCM_TIMERS];
+    uint8_t req_no;                 /* timer of the last 0x5fb, 0 when idle */
+    uint8_t last_5f9[8];            /* last answer logged */
+    uint8_t req_code;               /* request code of the last 0x5fb */
+    uint8_t last_5fb[8];
+    uint8_t last_5fc[8];
+    bool clock_valid;               /* true after a valid 0x5fc */
+    int64_t clock_base_sec;         /* seconds since Sunday 00:00:00 */
+    int64_t clock_base_ns;          /* virtual clock at clock_base_sec */
+    unsigned next_timer;
 
     bool registered[48];
     bool id_report[0x800];      /* ID status still owed to the guest */
@@ -241,6 +272,90 @@ static void car_002(ClarionQy8CarState *s, unsigned n, uint8_t *d)
     d[4] |= ((x >> 4) ^ (x & 0xf) ^ d[4]) << 4;
 }
 
+/*
+ * VCM status in 0x5f9 b2 bits 4..2 for the request code in 0x5fb b2 bits
+ * 4..2. Vehicle.exe takes a read (0) as answered at status 0, the two
+ * write steps (1, 2) at status 2 and the commit (4) at status 4.
+ */
+static unsigned vcm_status(uint8_t code)
+{
+    switch (code) {
+    case 1:
+    case 2:
+        return 2;
+    case 4:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+static void vcm_clock(ClarionQy8CarState *s, unsigned *h, unsigned *m,
+                      unsigned *wday)
+{
+    struct tm tm;
+
+    if (s->clock_valid) {
+        int64_t elapsed = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                           s->clock_base_ns) / NANOSECONDS_PER_SECOND;
+        int64_t total = (s->clock_base_sec + elapsed) % (7 * 86400);
+
+        if (total < 0) {
+            total += 7 * 86400;
+        }
+        *wday = total / 86400 + 1;      /* 0 none, Sunday is 1 in 0x5f9 */
+        total %= 86400;
+        *h = total / 3600;
+        *m = (total % 3600) / 60;
+        return;
+    }
+
+    qemu_get_timedate(&tm, 0);
+    *h = tm.tm_hour;
+    *m = tm.tm_min;
+    *wday = tm.tm_wday + 1;             /* 0 none, Sunday is 1 in 0x5f9 */
+}
+
+/*
+ * 0x5f9, one timer per frame. Layout of Vehicle.exe's decoder:
+ * b0 start hour <<3 | start min/10, b1 timer <<5 | end hour,
+ * b2 end min/10 <<5 | status <<2 | day0, b3 flag <<7 | day1 <<5,
+ * b4 day3 <<6 | clock minute, b5 clock hour <<3 | weekday,
+ * b6 option <<5 | day4 <<2, b7 day5 <<6 | day6 <<4 | on <<3 | day2.
+ */
+static void car_5f9(ClarionQy8CarState *s, unsigned n, uint8_t *d)
+{
+    unsigned no, status = 0, h, m, wday;
+    const VcmTimer *t;
+
+    if (s->req_no) {
+        no = s->req_no;
+        status = vcm_status(s->req_code);
+    } else {
+        no = s->next_timer % VCM_TIMERS + 1;
+        s->next_timer++;
+    }
+    t = s->editing[no - 1] ? &s->edit[no - 1] : &s->timer[no - 1];
+    vcm_clock(s, &h, &m, &wday);
+
+    d[0] = t->start_h << 3 | (t->start_m10 & 7);
+    d[1] = no << 5 | (t->end_h & 0x1f);
+    d[2] = t->end_m10 << 5 | status << 2 | (t->days[0] & 3);
+    d[3] = t->flag << 7 | (t->days[1] & 3) << 5;
+    d[4] = (t->days[3] & 3) << 6 | m;
+    d[5] = h << 3 | wday;
+    d[6] = (t->days[4] & 3) << 2;
+    d[7] = (t->days[5] & 3) << 6 | (t->days[6] & 3) << 4 | t->on << 3 |
+           (t->days[2] & 3);
+    if (s->req_no && memcmp(s->last_5f9, d, 8)) {
+        memcpy(s->last_5f9, d, 8);
+        qemu_log_mask(LOG_GUEST_ERROR, "clarion-qy8-car: 0x5f9 answer "
+                      "%02x %02x %02x %02x %02x %02x %02x %02x (timer %u, "
+                      "status %u)\n", d[0], d[1], d[2], d[3], d[4], d[5],
+                      d[6], d[7], no, status);
+    }
+}
+
 /* Periods are the car's, floored at 100 ms to keep the link light. */
 static const CarFrame car_frames[] = {
     { 0x50a, 100, 8, car_50a }, { 0x60d, 100, 8, car_60d },
@@ -252,7 +367,7 @@ static const CarFrame car_frames[] = {
     { 0x54b, 100, 8, NULL },    { 0x5e3, 500, 8, NULL },
     { 0x260, 100, 8, car_260 }, { 0x2de, 100, 8, car_2de },
     { 0x625, 100, 8, NULL },    { 0x481, 100, 8, NULL },
-    { 0x5f9, 500, 8, NULL },
+    { 0x5f9, 500, 8, car_5f9 },
     /* Receive monitors fault a group that never gets a frame. */
     { 0x286, 100, 8, NULL },    { 0x5ea, 100, 8, NULL },
     { 0x5c2, 100, 8, NULL },    { 0x5ed, 100, 8, NULL },
@@ -428,6 +543,183 @@ static void car_tick(void *opaque)
 }
 
 /*
+ * A real VCM answers a request within one 0x5f9 period. The cyclic frames
+ * share the link round robin and can keep 0x5f9 waiting for over a second,
+ * which the ZE1 build (requests through VSM, 2 s answer timeout) does not
+ * survive, so the answer goes straight to the link queue.
+ */
+static void vcm_answer_now(ClarionQy8CarState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned i = 0; i < ARRAY_SIZE(car_frames); i++) {
+        const CarFrame *f = &car_frames[i];
+        uint8_t data[8] = { 0 };
+
+        if (f->id != 0x5f9) {
+            continue;
+        }
+        if (!clarion_scpu_linked(s->scpu) || !s->registered[i] ||
+            car_id_is_external(s, f->id, now)) {
+            continue;
+        }
+        if (s->id_report[f->id]) {
+            s->due[i] = 0;          /* first send goes the normal way */
+            continue;
+        }
+        car_report_id_status(s, f->id);
+        f->build(s, s->count[i]++, data);
+        s->due[i] = now + f->period_ms * SCALE_MS;
+        clarion_scpu_can_rx(s->scpu, f->id, data, f->len);
+    }
+}
+
+/*
+ * 0x5fb, the head unit's timer request. Layout of Vehicle.exe's encoder:
+ * b0 start hour <<3 | start min/10, b1 timer <<5 | end hour,
+ * b2 end min/10 <<5 | request code <<2 | on <<1 | flag,
+ * b3 day0..day3, b4 day4..day6 (2 bits each, high bits first).
+ * The idle request ff 1f e0 .. names no timer. Hour 31 and minute 7 mean
+ * unset and are copied as-is.
+ */
+static void vcm_5fb(ClarionQy8CarState *s, const uint8_t *d, unsigned len)
+{
+    unsigned no, code;
+    VcmTimer *t;
+
+    if (len < 6 || !memcmp(s->last_5fb, d, 6)) {
+        return;
+    }
+    memcpy(s->last_5fb, d, 6);
+    qemu_log_mask(LOG_GUEST_ERROR, "clarion-qy8-car: 0x5fb %02x %02x %02x "
+                  "%02x %02x %02x\n", d[0], d[1], d[2], d[3], d[4], d[5]);
+
+    no = d[1] >> 5;
+    code = d[2] >> 2 & 7;
+    if (no < 1 || no > VCM_TIMERS) {
+        s->req_no = 0;
+        s->req_code = 0;
+        return;
+    }
+    t = &s->edit[no - 1];
+    switch (code) {
+    case 1:
+    case 2:
+        if (!s->editing[no - 1]) {
+            *t = s->timer[no - 1];
+            s->editing[no - 1] = true;
+        }
+        t->start_h = d[0] >> 3;
+        t->start_m10 = d[0] & 7;
+        t->end_h = d[1] & 0x1f;
+        t->end_m10 = d[2] >> 5;
+        t->on = d[2] >> 1 & 1;
+        t->flag = d[2] & 1;
+        for (unsigned i = 0; i < 7; i++) {
+            t->days[i] = d[3 + i / 4] >> (6 - 2 * (i % 4)) & 3;
+        }
+        break;
+    case 4:
+        /* commit */
+        if (s->editing[no - 1]) {
+            s->timer[no - 1] = *t;
+            s->editing[no - 1] = false;
+        }
+        break;
+    case 3:
+        /* cancel */
+        s->editing[no - 1] = false;
+        break;
+    default:
+        break;
+    }
+    s->req_no = no;
+    s->req_code = code;
+    vcm_answer_now(s);
+}
+
+/*
+ * 0x5fc carries the head unit's clock: b0 hour <<3 | weekday (Sunday 1),
+ * b1 second <<2, b1..b2 minute (6 bits from b1 bit 1). The VCM clock
+ * follows it and advances on QEMU_CLOCK_VIRTUAL; hour 31, minute 63 or
+ * weekday 0 are invalid and ignored. Only a new hour, minute or weekday
+ * is logged.
+ */
+static void vcm_5fc(ClarionQy8CarState *s, const uint8_t *d, unsigned len)
+{
+    unsigned h, m, sec, d_day;
+    bool changed;
+
+    if (len < 7) {
+        return;
+    }
+    h = d[0] >> 3;
+    d_day = d[0] & 7;
+    sec = d[1] >> 2;
+    m = (d[1] & 3) << 4 | d[2] >> 4;
+    changed = (s->last_5fc[0] >> 3) != h ||
+              (s->last_5fc[0] & 7) != d_day ||
+              ((s->last_5fc[1] & 3) << 4 | s->last_5fc[2] >> 4) != m;
+    if (changed) {
+        memcpy(s->last_5fc, d, 7);
+        qemu_log_mask(LOG_GUEST_ERROR, "clarion-qy8-car: 0x5fc %02x %02x %02x "
+                      "%02x %02x %02x %02x\n", d[0], d[1], d[2], d[3], d[4],
+                      d[5], d[6]);
+    }
+    if (h > 23 || m > 59 || sec > 59 || d_day == 0) {
+        return;
+    }
+    s->clock_base_sec = (int64_t)(d_day - 1) * 86400 +
+                        (int64_t)h * 3600 + (int64_t)m * 60 + sec;
+    s->clock_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->clock_valid = true;
+}
+
+static void vcm_can_tx(ClarionQy8CarState *s, unsigned id, const uint8_t *d,
+                       unsigned len)
+{
+    if (id == 0x5fb) {
+        vcm_5fb(s, d, len);
+    } else if (id == 0x5fc) {
+        vcm_5fc(s, d, len);
+    }
+}
+
+/*
+ * Frames the head unit sends: 51 (once), 54 (start cyclic: four header
+ * bytes, the record count, then 14-byte records id_hi id_lo len data[8]
+ * and three cycle bytes) and 55 (new cyclic data: one byte, then 10-byte
+ * records id_hi id_lo data[8]). Layouts of CAN.dll's builders.
+ */
+static void car_guest_tx(ClarionQy8CarState *s, const uint8_t *b,
+                         unsigned len)
+{
+    unsigned i;
+
+    switch (b[0]) {
+    case 0x51:
+        if (len >= 5) {
+            vcm_can_tx(s, b[3] << 8 | b[4], b + 5, MIN(len - 5, 8u));
+        }
+        break;
+    case 0x54:
+        for (i = 5; len >= 5 && i + 14 <= len && i < 5 + b[4] * 14u;
+             i += 14) {
+            vcm_can_tx(s, b[i] << 8 | b[i + 1], b + i + 3,
+                       MIN(b[i + 2], 8));
+        }
+        break;
+    case 0x55:
+        for (i = 2; i + 10 <= len; i += 10) {
+            vcm_can_tx(s, b[i] << 8 | b[i + 1], b + i + 2, 8);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/*
  * The transport answers 0x41 and 0x51 itself. The other registration and
  * transmit codes get the same shape of reply, or CAN.dll repeats them.
  */
@@ -457,6 +749,7 @@ static void car_body(void *opaque, const uint8_t *b, unsigned len)
 
         clarion_scpu_send(s->scpu, r, sizeof(r));
     }
+    car_guest_tx(s, b, len);
 }
 
 void clarion_qy8_car_attach(DeviceState *dev, DeviceState *scpu,
@@ -562,6 +855,192 @@ static void car_charging_set(Object *obj, bool value, Error **errp)
     car_inputs(s);
 }
 
+static void vcm_timer_index(const char *name, unsigned *i)
+{
+    *i = name[strlen(name) - 1] - '1';
+}
+
+static void vcm_format_side(char buf[6], uint8_t h, uint8_t m10)
+{
+    if (h == VCM_HOUR_UNSET || m10 == VCM_MIN_UNSET) {
+        strcpy(buf, "--:--");
+    } else {
+        snprintf(buf, 6, "%02u:%02u", h, m10 * 10);
+    }
+}
+
+static bool vcm_parse_side(const char **pp, uint8_t *h, uint8_t *m10,
+                           bool *is_set, const char *name, Error **errp)
+{
+    const char *p = *pp;
+    unsigned hh, mm;
+    int pos = 0;
+
+    if (g_str_has_prefix(p, "--:--")) {
+        *h = VCM_HOUR_UNSET;
+        *m10 = VCM_MIN_UNSET;
+        *is_set = false;
+        *pp = p + 5;
+        return true;
+    }
+    if (sscanf(p, "%2u:%2u%n", &hh, &mm, &pos) != 2 || pos != 5 ||
+        hh > 23 || mm > 59) {
+        error_setg(errp,
+                   "%s must be HH:MM-HH:MM [on|off] [days=DDDDDDD] "
+                   "(--:-- for an unset side) or unset [days=DDDDDDD]", name);
+        return false;
+    }
+    if (mm % 10 != 0) {
+        error_setg(errp, "%s minutes must be multiples of 10", name);
+        return false;
+    }
+    *h = hh;
+    *m10 = mm / 10;
+    *is_set = true;
+    *pp = p + 5;
+    return true;
+}
+
+static void car_timer_get_v(Object *obj, Visitor *v, const char *name,
+                            void *opaque, Error **errp)
+{
+    ClarionQy8CarState *s = CLARION_QY8_CAR(obj);
+    const VcmTimer *t;
+    g_autofree char *str = NULL;
+    char start[6], end[6], days[8];
+    const char *editing;
+    unsigned i;
+
+    vcm_timer_index(name, &i);
+    t = &s->timer[i];
+    editing = s->editing[i] ? " (being edited)" : "";
+    for (unsigned k = 0; k < 7; k++) {
+        days[k] = '0' + (t->days[k] & 3);
+    }
+    days[7] = 0;
+    if (t->start_h == VCM_HOUR_UNSET && t->end_h == VCM_HOUR_UNSET) {
+        str = g_strdup_printf("unset days=%s%s", days, editing);
+    } else {
+        vcm_format_side(start, t->start_h, t->start_m10);
+        vcm_format_side(end, t->end_h, t->end_m10);
+        str = g_strdup_printf("%s-%s %s days=%s%s", start, end,
+                              t->on ? "on" : "off", days, editing);
+    }
+    visit_type_str(v, name, &str, errp);
+}
+
+static bool vcm_parse_days(const char **pp, uint8_t days[7])
+{
+    const char *p = *pp;
+
+    if (!g_str_has_prefix(p, "days=")) {
+        return false;
+    }
+    p += 5;
+    for (unsigned k = 0; k < 7; k++) {
+        if (p[k] < '0' || p[k] > '3') {
+            return false;
+        }
+        days[k] = p[k] - '0';
+    }
+    *pp = p + 7;
+    return true;
+}
+
+static void car_timer_set_v(Object *obj, Visitor *v, const char *name,
+                            void *opaque, Error **errp)
+{
+    ClarionQy8CarState *s = CLARION_QY8_CAR(obj);
+    g_autofree char *str = NULL;
+    uint8_t sh, sm10, eh, em10;
+    bool start_set, end_set, on = true, has_days = false;
+    uint8_t days[7] = { 0 };
+    const char *p;
+    unsigned i;
+    VcmTimer *t;
+
+    if (!visit_type_str(v, name, &str, errp)) {
+        return;
+    }
+    vcm_timer_index(name, &i);
+    t = &s->timer[i];
+    if (g_str_has_prefix(str, "unset")) {
+        p = str + 5;
+        if (g_str_has_prefix(p, " days=")) {
+            p++;
+            if (!vcm_parse_days(&p, days)) {
+                error_setg(errp, "%s: invalid days= value", name);
+                return;
+            }
+            has_days = true;
+        }
+        if (g_str_has_prefix(p, " (being edited)")) {
+            p += 15;
+        }
+        if (*p != '\0') {
+            error_setg(errp, "%s: unexpected trailing text '%s'", name, p);
+            return;
+        }
+        t->start_h = t->end_h = VCM_HOUR_UNSET;
+        t->start_m10 = t->end_m10 = VCM_MIN_UNSET;
+        t->on = false;
+        if (has_days) {
+            memcpy(t->days, days, sizeof(days));
+        }
+        s->editing[i] = false;
+        return;
+    }
+    p = str;
+    if (!vcm_parse_side(&p, &sh, &sm10, &start_set, name, errp)) {
+        return;
+    }
+    if (*p != '-') {
+        error_setg(errp,
+                   "%s must be HH:MM-HH:MM [on|off] [days=DDDDDDD] "
+                   "(--:-- for an unset side) or unset [days=DDDDDDD]", name);
+        return;
+    }
+    p++;
+    if (!vcm_parse_side(&p, &eh, &em10, &end_set, name, errp)) {
+        return;
+    }
+    if (!start_set && !end_set) {
+        error_setg(errp, "%s: use 'unset' when neither time is set", name);
+        return;
+    }
+    if (g_str_has_prefix(p, " on") && (p[3] == '\0' || p[3] == ' ')) {
+        on = true;
+        p += 3;
+    } else if (g_str_has_prefix(p, " off") && (p[4] == '\0' || p[4] == ' ')) {
+        on = false;
+        p += 4;
+    }
+    if (g_str_has_prefix(p, " days=")) {
+        p++;
+        if (!vcm_parse_days(&p, days)) {
+            error_setg(errp, "%s: invalid days= value", name);
+            return;
+        }
+        has_days = true;
+    }
+    if (g_str_has_prefix(p, " (being edited)")) {
+        p += 15;
+    }
+    if (*p != '\0') {
+        error_setg(errp, "%s: unexpected trailing text '%s'", name, p);
+        return;
+    }
+    t->start_h = sh;
+    t->start_m10 = sm10;
+    t->end_h = eh;
+    t->end_m10 = em10;
+    t->on = on;
+    if (has_days) {
+        memcpy(t->days, days, sizeof(days));
+    }
+    s->editing[i] = false;
+}
+
 static char *car_gear_get(Object *obj, Error **errp)
 {
     return g_strdup_printf("%c", CLARION_QY8_CAR(obj)->gear);
@@ -625,6 +1104,15 @@ static void car_instance_init(Object *obj)
     s->ready = true;
     s->gear = 'P';
     car_set_ratio(s);
+    for (unsigned i = 0; i < VCM_TIMERS; i++) {
+        VcmTimer *t = &s->timer[i];
+
+        t->start_h = t->end_h = VCM_HOUR_UNSET;
+        t->start_m10 = t->end_m10 = VCM_MIN_UNSET;
+    }
+    /* idle requests, so the first real one is seen as a change */
+    memcpy(s->last_5fb, (uint8_t[]){ 0xff, 0x1f, 0xe0, 0, 0, 0 }, 6);
+    memset(s->last_5fc, 0xff, sizeof(s->last_5fc));
 }
 
 static void car_class_init(ObjectClass *klass, const void *data)
@@ -656,6 +1144,17 @@ static void car_class_init(ObjectClass *klass, const void *data)
     object_class_property_add_str(klass, "gear", car_gear_get, car_gear_set);
     object_class_property_set_description(klass, "gear",
         "P, R, N, D or B; R also sets the reverse input");
+    for (unsigned i = 1; i <= VCM_TIMERS; i++) {
+        g_autofree char *name = g_strdup_printf("timer%u", i);
+
+        object_class_property_add(klass, name, "str", car_timer_get_v,
+                                  car_timer_set_v, NULL, NULL);
+        object_class_property_set_description(klass, name, i <= 2 ?
+            "VCM charge timer: HH:MM-HH:MM [on|off] [days=DDDDDDD] "
+            "(--:-- for unset side) or unset [days=DDDDDDD]" :
+            "VCM climate timer: HH:MM-HH:MM [on|off] [days=DDDDDDD] "
+            "(--:-- for unset side) or unset [days=DDDDDDD]");
+    }
     object_class_property_add_str(klass, "mode", car_mode_get, car_mode_set);
     object_class_property_set_description(klass, "mode",
         "static, drive (odometer up, charge and range down) or charge");

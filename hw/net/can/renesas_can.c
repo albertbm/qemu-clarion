@@ -208,6 +208,9 @@ typedef struct CanAutoReply {
 struct RenesasCANState {
     SysBusDevice parent_obj;
 
+    RenesasCanTxFn tx_listener;
+    void *tx_listener_opaque;
+
     MemoryRegion iomem;
     qemu_irq irq;
 
@@ -644,6 +647,10 @@ static void can_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
                                      data);
                     can_log_frame(s, "TX", mbidx, id, ext, dlc, data, NULL);
                     can_tcu_auto_reply_tx(s, id, ext, dlc, data);
+                    if (s->tx_listener && !ext) {
+                        s->tx_listener(s->tx_listener_opaque, id, data,
+                                       MIN(dlc, 8));
+                    }
                     /* "sent" at once: TRMREQ cleared, data ready */
                     s->ctl[mbidx] = (s->ctl[mbidx] & ~MCTL_TRMREQ) |
                                     MCTL_DATA;
@@ -1361,6 +1368,22 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
             }
         }
     }
+}
+
+void renesas_can_set_tx_listener(DeviceState *dev, RenesasCanTxFn fn,
+                                 void *opaque)
+{
+    RenesasCANState *s = RENESAS_CAN(dev);
+
+    s->tx_listener = fn;
+    s->tx_listener_opaque = opaque;
+}
+
+void renesas_can_inject_frame(DeviceState *dev, uint32_t id,
+                              const uint8_t *data, unsigned dlc)
+{
+    can_inject(RENESAS_CAN(dev), id, false, MIN(dlc, 8), data, "mcan-panel",
+               false);
 }
 
 static void can_rx_set(Object *obj, const char *value, Error **errp)
