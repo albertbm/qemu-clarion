@@ -13,8 +13,13 @@ typedef struct ClarionRcan ClarionRcan;
 
 ClarionRcan *clarion_rcan_init(MemoryRegion *sysmem, hwaddr base, qemu_irq irq);
 
+typedef void (*ClarionRcanRxFallbackFn)(void *opaque, uint16_t id,
+                                        const uint8_t *data, unsigned len);
+
 bool clarion_rcan_inject(ClarionRcan *s, uint16_t id, const uint8_t *data,
                          unsigned len);
+void clarion_rcan_set_rx_fallback(ClarionRcan *s, ClarionRcanRxFallbackFn fn,
+                                  void *opaque);
 void clarion_rcan_set_log(ClarionRcan *s, const char *path);
 void clarion_rcan_set_replay(ClarionRcan *s, const char *path);
 

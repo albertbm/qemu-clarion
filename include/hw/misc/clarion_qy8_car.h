@@ -23,4 +23,14 @@ typedef void (*ClarionQy8CarInputsFn)(void *opaque, bool ignition,
 void clarion_qy8_car_attach(DeviceState *car, DeviceState *scpu,
                             ClarionQy8CarInputsFn fn, void *opaque);
 
+/*
+ * Forward an externally injected standard-ID frame to the attached sub CPU.
+ * Drops the frame when the link is not up or its queue is full. While frames
+ * for a model ID keep arriving, the model suppresses its own copy until three
+ * of that ID's own periods elapse without external traffic. If the ID was
+ * registered with monitoring, sends status 0x64 <id> '3' once first.
+ */
+bool clarion_qy8_car_external_rx(DeviceState *car, uint16_t id,
+                                 const uint8_t *data, unsigned len);
+
 #endif

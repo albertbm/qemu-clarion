@@ -53,6 +53,8 @@ struct ClarionRcan {
     bool halt_requested;
     FILE *canlog;
     GPtrArray *replay;
+    ClarionRcanRxFallbackFn rx_fallback;
+    void *rx_fallback_opaque;
 };
 
 typedef struct RcanReplay {
@@ -499,9 +501,19 @@ static void rcan_replay_tick(void *opaque)
 {
     RcanReplay *r = opaque;
 
-    clarion_rcan_inject(r->s, r->id, r->data, r->len);
+    if (!clarion_rcan_inject(r->s, r->id, r->data, r->len) &&
+        r->s->rx_fallback) {
+        r->s->rx_fallback(r->s->rx_fallback_opaque, r->id, r->data, r->len);
+    }
     timer_mod(r->timer,
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + r->period_ms);
+}
+
+void clarion_rcan_set_rx_fallback(ClarionRcan *s, ClarionRcanRxFallbackFn fn,
+                                  void *opaque)
+{
+    s->rx_fallback = fn;
+    s->rx_fallback_opaque = opaque;
 }
 
 void clarion_rcan_set_log(ClarionRcan *s, const char *path)
