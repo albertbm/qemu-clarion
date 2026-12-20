@@ -3748,7 +3748,7 @@ static void qy8_g2d_log_set(Object *obj, const char *value, Error **errp)
 /* car-<name> on the machine is <name> on the car model */
 static const char *const qy8_car_props[] = {
     "soc", "range", "ready", "gear", "speed", "power", "odo", "plugged",
-    "charging", "mode",
+    "charging", "mode", "timer1", "timer2", "timer3", "timer4",
 };
 
 static void qy8_machine_instance_init(Object *obj)
