@@ -50,6 +50,7 @@
 #include "hw/misc/clarion_usbphy.h"
 #include "hw/misc/clarion_shcore.h"
 #include "hw/misc/clarion_dispmicom.h"
+#include "hw/misc/clarion_mcan_panel.h"
 #include "hw/misc/clarion_ublox.h"
 #include "hw/misc/clarion_motion_sensors.h"
 #include "hw/misc/clarion_scpu.h"
@@ -1900,6 +1901,7 @@ struct Qy8MachineState {
     Qy8Hscif hscif0;
     DeviceState *micom;
     DeviceState *dispmicom;
+    ClarionMcanPanel *mcan_panel;   /* MCAN switch panel on the CAN model */
     DeviceState *ublox;
     DeviceState *motion_sensors;
     DeviceState *sdhi[QY8_NUM_SDHI];
@@ -2385,6 +2387,18 @@ static void qy8_add_ram(MemoryRegion *sysmem, MemoryRegion *mr,
     memory_region_add_subregion(sysmem, base, mr);
 }
 
+static void qy8_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
+                            unsigned len)
+{
+    renesas_can_inject_frame(opaque, id, data, len);
+}
+
+static void qy8_mcan_hu_tx(void *opaque, uint32_t id, const uint8_t *data,
+                           unsigned dlc)
+{
+    clarion_mcan_panel_hu_frame(opaque, id, data, dlc);
+}
+
 static void qy8_init(MachineState *machine)
 {
     Qy8MachineState *s = QY8_MACHINE(machine);
@@ -2710,6 +2724,8 @@ static void qy8_init(MachineState *machine)
         /* stable path /machine/panel-micom for injecting keys with qom-set */
         object_property_add_child(OBJECT(s), "panel-micom",
                                   OBJECT(s->dispmicom));
+        /* STATUS and ZERO EMISSION go to the MCAN switch panel below */
+        qdev_prop_set_bit(s->dispmicom, "can-key-input", true);
         qdev_realize_and_unref(s->dispmicom, NULL, &error_fatal);
     }
 
@@ -3053,6 +3069,25 @@ static void qy8_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(s->can), 0, QY8_CAN_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(s->can), 0,
                            qdev_get_gpio_in(s->gic, QY8_CAN_SPI));
+
+        /*
+         * MCAN switch panel: the keys without a display-micom code. G214
+         * polls it on 0x601 and reads 0x681, G218 uses 0x603 / 0x683.
+         */
+        if (s->dispmicom) {
+            bool g218 = s->board_properties &&
+                        !strcmp(s->board_properties->name, "g218");
+
+            s->mcan_panel = clarion_mcan_panel_new(
+                g218 ? &clarion_mcan_panel_qy8_g218 :
+                       &clarion_mcan_panel_qy8_g214,
+                qy8_mcan_inject, s->can);
+            renesas_can_set_tx_listener(s->can, qy8_mcan_hu_tx,
+                                        s->mcan_panel);
+            clarion_dispmicom_set_can_key_sink(s->dispmicom,
+                                               clarion_mcan_panel_key,
+                                               s->mcan_panel);
+        }
     }
 
     /*
@@ -3713,7 +3748,7 @@ static void qy8_g2d_log_set(Object *obj, const char *value, Error **errp)
 /* car-<name> on the machine is <name> on the car model */
 static const char *const qy8_car_props[] = {
     "soc", "range", "ready", "gear", "speed", "power", "odo", "plugged",
-    "charging", "mode",
+    "charging", "mode", "timer1", "timer2", "timer3", "timer4",
 };
 
 static void qy8_machine_instance_init(Object *obj)

@@ -187,7 +187,8 @@ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
 
 system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
 system_ss.add(when: 'CONFIG_CLARION_MICOM', if_true: files('clarion_micom.c'))
-system_ss.add(when: 'CONFIG_CLARION_DISPMICOM', if_true: files('clarion_dispmicom.c'))
+system_ss.add(when: 'CONFIG_CLARION_DISPMICOM', if_true: files('clarion_dispmicom.c',
+                                                                   'clarion_mcan_panel.c'))
 system_ss.add(when: 'CONFIG_CLARION_SCPU', if_true: files('clarion_scpu.c'))
 system_ss.add(when: 'CONFIG_CLARION_QY8_CAR', if_true: files('clarion_qy8_car.c'))
 system_ss.add(when: 'CONFIG_CLARION_BCM', if_true: files('clarion_bcm.c'))
