@@ -2215,6 +2215,17 @@ static void qy8_car_set(Object *obj, bool value, Error **errp)
     QY8_MACHINE(obj)->car_on = value;
 }
 
+/* Injected CAN frames no mailbox took go to the sub CPU the car sits behind. */
+static void qy8_can_rx_fallback(void *opaque, uint16_t id,
+                                const uint8_t *data, unsigned len)
+{
+    Qy8MachineState *s = opaque;
+
+    if (s->hscif0.scpu) {
+        clarion_qy8_car_external_rx(s->car, id, data, len);
+    }
+}
+
 /* The car model moved one of the inputs the head unit reads off the board. */
 static void qy8_car_inputs(void *opaque, bool ignition, bool reverse,
                            unsigned speed_kmh)
@@ -3016,6 +3027,7 @@ static void qy8_init(MachineState *machine)
      */
     if (g_strcmp0(getenv("QY8_CAN"), "off") != 0) {
         s->can = qdev_new(TYPE_RENESAS_CAN);
+        renesas_can_set_rx_fallback(s->can, qy8_can_rx_fallback, s);
         object_property_set_bool(OBJECT(s->can), "tcu-auto-reply",
                                  s->tcu_auto_reply, &error_fatal);
         object_property_set_int(OBJECT(s->can), "tcu-state-reply",

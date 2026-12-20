@@ -21,8 +21,9 @@
 #include "hw/misc/clarion_scpu.h"
 #include "hw/misc/clarion_qy8_car.h"
 
-#define CAR_TICK_NS     (10 * 1000 * 1000)
-#define CAR_MAX_PENDING 8
+#define CAR_TICK_NS         (10 * 1000 * 1000)
+#define CAR_MAX_PENDING     8
+#define CAR_EXT_MAX_PENDING 32
 
 #define MSG_NOTICE_REG  0x41
 #define MSG_ID_STATUS   0x64    /* sub-CPU: receive state of a monitored ID */
@@ -68,7 +69,8 @@ struct ClarionQy8CarState {
     unsigned in_speed;
 
     bool registered[48];
-    bool report[48];            /* ID status still owed to the guest */
+    bool id_report[0x800];      /* ID status still owed to the guest */
+    int64_t ext_until[48];      /* virtual ns while an external source owns */
     int64_t due[48];
     unsigned count[48];
     unsigned next;
@@ -330,6 +332,57 @@ static void car_step(ClarionQy8CarState *s, double dt)
     }
 }
 
+static void car_report_id_status(ClarionQy8CarState *s, uint16_t id)
+{
+    uint8_t st[4];
+
+    if (id > 0x7ff || !s->id_report[id]) {
+        return;
+    }
+    /* CAN.dll holds a cyclic ID as lost until the sub CPU says so */
+    st[0] = MSG_ID_STATUS;
+    st[1] = id >> 8;
+    st[2] = id;
+    st[3] = ID_RECEIVING;
+    clarion_scpu_send(s->scpu, st, sizeof(st));
+    s->id_report[id] = false;
+}
+
+static bool car_id_is_external(ClarionQy8CarState *s, uint16_t id, int64_t now)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(car_frames); i++) {
+        if (car_frames[i].id == id) {
+            return now < s->ext_until[i];
+        }
+    }
+    return false;
+}
+
+bool clarion_qy8_car_external_rx(DeviceState *dev, uint16_t id,
+                                 const uint8_t *data, unsigned len)
+{
+    ClarionQy8CarState *s = CLARION_QY8_CAR(dev);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->scpu || id > 0x7ff || len > 8) {
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(car_frames); i++) {
+        if (car_frames[i].id == id) {
+            s->ext_until[i] = now + 3 * (int64_t)car_frames[i].period_ms *
+                              SCALE_MS;
+            break;
+        }
+    }
+    if (!clarion_scpu_linked(s->scpu) ||
+        clarion_scpu_pending(s->scpu) >= CAR_EXT_MAX_PENDING) {
+        return false;
+    }
+    car_report_id_status(s, id);
+    clarion_scpu_can_rx(s->scpu, id, data, len);
+    return true;
+}
+
 static void car_send(ClarionQy8CarState *s, int64_t now)
 {
     unsigned i, k;
@@ -347,16 +400,11 @@ static void car_send(ClarionQy8CarState *s, int64_t now)
         }
         i = (s->next + k) % ARRAY_SIZE(car_frames);
         f = &car_frames[i];
-        if (!s->registered[i] || now < s->due[i]) {
+        if (!s->registered[i] || now < s->due[i] ||
+            car_id_is_external(s, f->id, now)) {
             continue;
         }
-        if (s->report[i]) {
-            /* CAN.dll holds a cyclic ID as lost until the sub CPU says so */
-            uint8_t st[4] = { MSG_ID_STATUS, f->id >> 8, f->id, ID_RECEIVING };
-
-            clarion_scpu_send(s->scpu, st, sizeof(st));
-            s->report[i] = false;
-        }
+        car_report_id_status(s, f->id);
         if (f->build) {
             f->build(s, s->count[i], data);
         }
@@ -391,11 +439,13 @@ static void car_body(void *opaque, const uint8_t *b, unsigned len)
     if (c == MSG_NOTICE_REG && len >= 7) {
         unsigned id = b[5] << 8 | b[6];
 
+        if (id <= 0x7ff) {
+            /* b2 '1' asks for receive monitoring */
+            s->id_report[id] = b[2] == '1';
+        }
         for (unsigned i = 0; i < ARRAY_SIZE(car_frames); i++) {
             if (car_frames[i].id == id) {
                 s->registered[i] = true;
-                /* b2 '1' asks for receive monitoring */
-                s->report[i] = b[2] == '1';
             }
         }
     } else if ((c & 0xf0) == 0x40 && len >= 7) {
