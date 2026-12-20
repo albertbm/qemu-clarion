@@ -545,6 +545,18 @@ picks the column (`row` for EUR and USA units, the default).
 | `=` / `-` | VOL knob | `0x35` | `0x35` |
 | `O` | POWER (VOL knob push) | bare `0x37` frame | bare `0x37` frame |
 | `B` | brightness (QY7 only) | — | — |
+| `T` | STATUS | MCAN `0x31` | MCAN `0x31` |
+| `Z` | ZERO EMISSION | MCAN `0x4c` | MCAN `0x4c` |
+
+STATUS and ZERO EMISSION have no panel code: they come from the MCAN switch
+panel (`hw/misc/clarion_mcan_panel.c`, shared with QY7) through the CAN model.
+The head unit polls the panel with `f0 23 0a 01 ff ff ff ff` every 500 ms,
+on `0x601` on G214 boards and `0x603` on G218; once the first key started
+it, the panel answers each poll with `f0 23 0a 02 00 00 00 00` on `0x681` /
+`0x683`. A key sends the QY7 sequence on that ID: `E0` and the type-2 setup
+on the first key, then the press/release pair `04 <seq> 40 0d <code|80>`,
+`04 <seq> 40 0d <code>`. Other frames the head unit sends to the panel are
+logged with `-d guest_errors`.
 
 Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 `key="CODE[,HOLD_MS]"` (hex matrix code, default hold 150 ms) or a raw frame
