@@ -635,6 +635,20 @@ static void qy7_set_bcm(Object *obj, bool value, Error **errp)
     ((QY7MachineState *)obj)->bcm_on = value;
 }
 
+#define QY7_SCPU_MAX_PENDING 32
+
+static void qy7_rcan_rx_fallback(void *opaque, uint16_t id,
+                                 const uint8_t *data, unsigned len)
+{
+    QY7MachineState *s = opaque;
+
+    if (!s->scpu || !clarion_scpu_linked(s->scpu) ||
+        clarion_scpu_pending(s->scpu) >= QY7_SCPU_MAX_PENDING) {
+        return;
+    }
+    clarion_scpu_can_rx(s->scpu, id, data, len);
+}
+
 static void qy7_inject_can(QY7MachineState *s, uint16_t id, const uint8_t *data,
                            unsigned len)
 {
@@ -1085,6 +1099,8 @@ static void qy7_init(MachineState *machine)
 
     qmachine->rcan = clarion_rcan_init(sysmem, 0x1ffd0000,
                                        clarion_qy7_int2_rcan_irq(int2));
+    clarion_rcan_set_rx_fallback(qmachine->rcan, qy7_rcan_rx_fallback,
+                                 qmachine);
     if (qmachine->can_log_path) {
         clarion_rcan_set_log(qmachine->rcan, qmachine->can_log_path);
     }
