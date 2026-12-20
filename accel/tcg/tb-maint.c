@@ -1203,6 +1203,33 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
 }
 
 /*
+ * Return true if any TB on page @p overlaps [start, last] (both within
+ * the page). Call with @p locked.
+ */
+static bool tb_page_range_has_tb(PageDesc *p, tb_page_addr_t start,
+                                 tb_page_addr_t last)
+{
+    TranslationBlock *tb;
+    PageForEachNext n;
+
+    PAGE_FOR_EACH_TB(start, last, p, tb, n) {
+        tb_page_addr_t tb_start = tb_page_addr0(tb);
+        tb_page_addr_t tb_last = tb_start + tb->size - 1;
+
+        if (n == 0) {
+            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
+        } else {
+            tb_start = tb_page_addr1(tb);
+            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+        }
+        if (!(tb_last < start || tb_start > last)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
@@ -1214,7 +1241,27 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
 
     if (p) {
         ram_addr_t last = start + len - 1;
-        struct page_collection *pages = page_collection_lock(start, last);
+        struct page_collection *pages;
+
+        /*
+         * Guests such as Windows CE keep data (e.g. the kernel data page)
+         * on the same physical page as translated code.  Every store to
+         * such a page lands here, yet almost none touch a TB.  Check that
+         * cheaply under the single page lock before paying for a full
+         * page_collection_lock() (tree allocation, locking the pages of
+         * every TB on the page).
+         */
+        if (((start ^ last) & TARGET_PAGE_MASK) == 0) {
+            bool overlap;
+
+            page_lock(p);
+            overlap = !p->first_tb || tb_page_range_has_tb(p, start, last);
+            page_unlock(p);
+            if (!overlap) {
+                return;
+            }
+        }
+        pages = page_collection_lock(start, last);
 
         tb_invalidate_phys_page_range__locked(cpu, pages, p,
                                               start, last, ra);
